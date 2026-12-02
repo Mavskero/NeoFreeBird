@@ -18,6 +18,14 @@ on:
         default: ""
         required: false
         type: string
+      runner:
+        description: "Runner for the build; macOS arm64 runners sometimes never get a machine, macos-15-intel is the fallback"
+        default: macos-latest
+        required: false
+        type: choice
+        options:
+          - macos-latest
+          - macos-15-intel
 
 permissions:
   contents: write
@@ -55,7 +63,7 @@ jobs:
   release:
     needs: version
     if: needs.version.outputs.release == 'true'
-    runs-on: macos-latest
+    runs-on: ${{ inputs.runner || 'macos-latest' }}
     env:
       VERSION: ${{ needs.version.outputs.version }}
       BASE: ${{ needs.version.outputs.base }}
