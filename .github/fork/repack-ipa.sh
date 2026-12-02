@@ -70,6 +70,13 @@ plutil -replace CFBundleVersion -string "$version" "$work/$app/Info.plist"
 
 cp "$base" "$out"
 zip -q -d "$out" "$app/BHTwitter.bundle/*"
+# X ships an ExtensionKit crash reporter in Extensions/. SideStore only rewrites
+# the bundle IDs of PlugIns/*.appex, so iOS refuses the install ("Failed to set
+# app extension placeholders ... com.atebits.Tweetie2.CrashReporterExtension").
+# It only sends crash logs to X; drop it.
+if grep -q "^$app/Extensions/" "$work/listing"; then
+  zip -q -d "$out" "$app/Extensions/*"
+fi
 (cd "$work" && zip -q -r -X "$out" "$app/Frameworks/BHTwitter.dylib" "$app/Info.plist" "$app/BHTwitter.bundle")
 
 # Read it back.
@@ -78,4 +85,8 @@ got=$(plutil -extract CFBundleVersion raw "$work/check.plist")
 [[ $got == "$version" ]] || { echo "CFBundleVersion is $got, expected $version" >&2; exit 1; }
 cmp -s <(unzip -p "$out" "$app/Frameworks/BHTwitter.dylib") "$target" \
   || { echo "BHTwitter.dylib in $out is not the new build" >&2; exit 1; }
+unzip -Z1 "$out" > "$work/out-listing"
+if grep -q "^$app/Extensions/" "$work/out-listing"; then
+  echo "$out still has $app/Extensions/" >&2; exit 1
+fi
 echo "$out: $(plutil -extract CFBundleShortVersionString raw "$work/check.plist") ($got)"
