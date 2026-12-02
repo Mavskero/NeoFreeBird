@@ -1,0 +1,120 @@
+# Mavskero fork release: builds this fork's tweak, puts it into upstream's own
+# NeoFreeBird-sideloaded-X IPA for the same base version, and publishes it as a
+# GitHub release of this fork, which the Mavskero/sidestore-source feed picks up.
+#
+# A release happens when the version in `control` (<upstream version>-mav.N,
+# maintained by sidestore-source/scripts/fork_version.py) has no release yet,
+# so pushing a version bump to v7 is the release trigger.
+name: Fork Release
+
+on:
+  push:
+    branches: [v7]
+    paths: [control]
+  workflow_dispatch:
+    inputs:
+      base_ipa_url:
+        description: "(Optional) NeoFreeBird sideload IPA to build on; default: NeoFreeBird/app's NeoFreeBird-sideloaded-X IPA for the base version"
+        default: ""
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: fork-release
+  cancel-in-progress: false
+
+jobs:
+  version:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+      base: ${{ steps.v.outputs.base }}
+      release: ${{ steps.v.outputs.release }}
+    steps:
+      - uses: actions/checkout@v6
+      - id: v
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version="$(awk '/^Version:/ {print $2}' control)"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "base=${version%-mav.*}" >> "$GITHUB_OUTPUT"
+          if [[ "$version" != *-mav.* ]]; then
+            echo "control Version $version has no fork suffix; nothing to release"
+            echo "release=false" >> "$GITHUB_OUTPUT"
+          elif gh release view "v$version" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "v$version is already released"
+            echo "release=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "release=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  release:
+    needs: version
+    if: needs.version.outputs.release == 'true'
+    runs-on: macos-latest
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      BASE: ${{ needs.version.outputs.base }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+        with:
+          path: main
+          submodules: recursive
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Build tweak
+        uses: ./main/.github/actions/test-build
+        env:
+          THEOS: ${{ github.workspace }}/theos
+          BUILD_DIR: ${{ github.workspace }}/ffmpeg-build
+
+      - name: Upstream IPA
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BASE_IPA_URL: ${{ inputs.base_ipa_url }}
+        run: |
+          mkdir base
+          if [[ -n "$BASE_IPA_URL" ]]; then
+            curl --fail --location "$BASE_IPA_URL" --output base/base.ipa
+          else
+            gh release download "v$BASE" -R NeoFreeBird/app -p 'NeoFreeBird-sideloaded-X_*.ipa' -D base
+            mv base/*.ipa base/base.ipa
+          fi
+          unzip -tq base/base.ipa
+
+      - name: Repack
+        id: repack
+        run: |
+          unzip -p base/base.ipa Payload/Twitter.app/Info.plist > base/Info.plist
+          x_version="$(plutil -extract CFBundleShortVersionString raw base/Info.plist)"
+          output="NeoFreeBird-sideloaded-X_${VERSION}_${x_version}.ipa"
+          main/.github/fork/repack-ipa.sh base/base.ipa main/.theos/obj/debug/BHTwitter.dylib \
+            "main/layout/Library/Application Support/BHT/BHTwitter.bundle" "$VERSION" "$output"
+          echo "ipa=$output" >> "$GITHUB_OUTPUT"
+          echo "x=$x_version" >> "$GITHUB_OUTPUT"
+
+      - name: Release
+        working-directory: main
+        env:
+          GH_TOKEN: ${{ github.token }}
+          IPA: ${{ github.workspace }}/${{ steps.repack.outputs.ipa }}
+          X_VERSION: ${{ steps.repack.outputs.x }}
+        run: |
+          previous="$(git tag --list 'v*-mav.*' --sort=-v:refname | head -1)"
+          range="${previous:+$previous..}HEAD"
+          {
+            echo "NeoFreeBird fork $VERSION · X $X_VERSION"
+            echo
+            echo "基于上游 NeoFreeBird/app v$BASE 的 NeoFreeBird-sideloaded-X，SideStore 显示为 $X_VERSION ($VERSION)。"
+            echo
+            echo "**Changes**"
+            git log --no-merges --pretty='- %s' "$range" --author='Mavskero' -- . ':!control' | head -40
+          } > ../notes.md
+          gh release create "v$VERSION" "$IPA" -R "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" --title "NeoFreeBird (Mav) $VERSION" --notes-file ../notes.md
