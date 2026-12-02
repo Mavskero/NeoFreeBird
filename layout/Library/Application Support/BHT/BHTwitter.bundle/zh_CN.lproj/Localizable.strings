@@ -22,6 +22,17 @@
 "SHOW_SCROLL_INDICATOR_TITLE" = "始终显示滚动条";
 "IPAD_SPLIT_VIEW_TITLE" = "启用 iPad 分屏视图";
 "IPAD_SPLIT_VIEW_DETAIL" = "允许你在 iPad（和 iPhone Duo）上以分屏视图使用 Twitter。这允许你在一侧打开推文，在另一侧打开你的时间线。";
+"ANDROID_BACK_GESTURE_TITLE" = "安卓式返回手势";
+"ANDROID_BACK_GESTURE_DETAIL" = "从屏幕左侧或右侧边缘向内滑动即可返回：收起键盘、关闭侧边菜单、弹出页面或媒体查看器、返回上一页，最后回到首页。";
+"ANDROID_BACK_GESTURE_SIDES_TITLE" = "返回手势边缘";
+"ANDROID_BACK_GESTURE_SIDES_BOTH" = "左右两侧";
+"ANDROID_BACK_GESTURE_SIDES_LEFT" = "仅左侧";
+"ANDROID_BACK_GESTURE_SIDES_RIGHT" = "仅右侧";
+"ANDROID_BACK_GESTURE_WIDTH_TITLE" = "返回手势边缘宽度";
+"ANDROID_BACK_GESTURE_WIDTH_FORMAT" = "%ld pt";
+"ANDROID_BACK_GESTURE_EXIT_TITLE" = "连续返回两次退出";
+"ANDROID_BACK_GESTURE_EXIT_DETAIL" = "在首页且无处可返回时，连续返回两次退出应用。关闭时，在首页从左边缘滑动照常打开侧边菜单。";
+"ANDROID_BACK_GESTURE_EXIT_TOAST" = "再返回一次退出";
 
 /* appearance */
 

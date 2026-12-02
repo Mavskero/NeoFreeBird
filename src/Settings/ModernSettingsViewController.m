@@ -14,6 +14,7 @@
 #import "Settings/Pages/ChatSettingsViewController.h"
 #import "Settings/Pages/DebugSettingsViewController.h"
 #import "Settings/Pages/ExperimentalSettingsViewController.h"
+#import "Settings/Pages/GeneralSettingsViewController.h"
 #import "Settings/Pages/PresetsSettingsViewController.h"
 #import "Settings/Pages/ProfilesSettingsViewController.h"
 #import "Settings/Pages/TimelinesSettingsViewController.h"
@@ -722,9 +723,8 @@
 #pragma mark - Navigation to Sub-pages
 
 - (void)showLayoutSettings {
-    ModernSettingsPageViewController* vc =
-        [[ModernSettingsPageViewController alloc] initWithAccount:self.account
-                                                          pageKey:@"general"];
+    GeneralSettingsViewController* vc =
+        [[GeneralSettingsViewController alloc] initWithAccount:self.account];
     [self.navigationController pushViewController:vc animated:YES];
 }
 

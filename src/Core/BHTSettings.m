@@ -33,7 +33,29 @@ static NSDictionary<NSString*, NSDictionary*>* BHTSettingsPages(void) {
                     @{@"key": @"show_scroll_indicator",
                       @"default": @NO},
                     @{@"key": @"ipad_split_view",
-                      @"default": @YES}
+                      @"default": @YES},
+                    // Mavskero fork: Android-style back gesture (BackGesture.m)
+                    @{@"key": @"android_back_gesture",
+                      @"default": @YES},
+                    @{
+                        @"type": @"compactButton",
+                        @"parentKey": @"android_back_gesture",
+                        @"key": @"android_back_gesture_sides",
+                        @"default": @0,
+                        @"titleKey": @"ANDROID_BACK_GESTURE_SIDES_TITLE",
+                        @"action": @"showBackGestureSidesPicker:"
+                    },
+                    @{
+                        @"type": @"compactButton",
+                        @"parentKey": @"android_back_gesture",
+                        @"key": @"android_back_gesture_width",
+                        @"default": @24,
+                        @"titleKey": @"ANDROID_BACK_GESTURE_WIDTH_TITLE",
+                        @"action": @"showBackGestureWidthPicker:"
+                    },
+                    @{@"key": @"android_back_gesture_exit",
+                      @"parentKey": @"android_back_gesture",
+                      @"default": @NO}
                 ]
             },
             @"appearance": @{

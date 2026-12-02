@@ -1,0 +1,722 @@
+//
+//  BackGesture.m
+//  NeoFreeBird
+//
+//  Android-style back gesture, everywhere in the app.
+//
+//  Put a finger on the left or right edge of the screen and drag inward. An
+//  arrow follows the finger; once it has been dragged far enough the arrow
+//  lights up with a light tap. Let go then to go back, or drag back toward the
+//  edge to cancel. Within the edge strip the gesture wins over everything else
+//  that starts there (UIKit's swipe back, the side drawer swipe, the timeline
+//  pager, media carousels).
+//
+//  "Back" does the first of these that applies, like Android's back stack:
+//    1. hide the keyboard
+//    2. close the side drawer
+//    3. something shown on top (an alert, menu, sheet, media viewer, the
+//       composer): cancel it, go back inside it, or close it the way its own
+//       Close/Cancel button would (so "discard this post?" still asks)
+//    4. go back to the previous page
+//    5. on another tab: go to the first tab (Home)
+//    6. at the very start, if turned on: swipe again within 2 seconds to leave
+//
+//  With nothing to go back to, the touch is left alone, so X's own drawer
+//  swipe still works on Home.
+//
+
+#import <UIKit/UIKit.h>
+#import <objc/message.h>
+#import <objc/runtime.h>
+#import "Core/BHTBundle.h"
+#import "Core/BHTSettings.h"
+#import "Padlock/AuthViewController.h"
+
+static NSString* const NFBBackGestureKey = @"android_back_gesture";
+static NSString* const NFBBackGestureSidesKey = @"android_back_gesture_sides";
+static NSString* const NFBBackGestureWidthKey = @"android_back_gesture_width";
+static NSString* const NFBBackGestureExitKey = @"android_back_gesture_exit";
+
+static const CGFloat NFBBackCommit = 64.0;   // drag needed to go back
+static const CGFloat NFBBackFling = 900.0;   // or a quick flick...
+static const CGFloat NFBBackFlingMin = 24.0; // ...of at least this much
+static const NSTimeInterval NFBBackExitWindow = 2.0;
+static const void* NFBBackAttachedKey = &NFBBackAttachedKey;
+
+typedef NS_ENUM(NSInteger, NFBBackAction) {
+    NFBBackActionNone = 0,
+    NFBBackActionKeyboard,
+    NFBBackActionCloseDrawer,
+    NFBBackActionCancelAlert,
+    NFBBackActionPopPresented,
+    NFBBackActionBarButton,
+    NFBBackActionDismissPresented,
+    NFBBackActionAttemptDismiss,
+    NFBBackActionPop,
+    NFBBackActionBackButton,
+    NFBBackActionFirstTab,
+    NFBBackActionExitApp,
+};
+
+static BOOL NFBBackEnabled(void) {
+    return [BHTSettings boolForKey:NFBBackGestureKey];
+}
+
+// 0 both edges, 1 left only, 2 right only
+static NSInteger NFBBackSides(void) {
+    return [BHTSettings integerForKey:NFBBackGestureSidesKey];
+}
+
+static CGFloat NFBBackZone(UIWindow* window, BOOL left) {
+    NSInteger width = [BHTSettings integerForKey:NFBBackGestureWidthKey];
+    if (width <= 0) width = 24;
+    // In landscape the notch side has a wide inset; start the strip where the
+    // content starts so the edge stays easy to reach.
+    CGFloat inset = left ? window.safeAreaInsets.left : window.safeAreaInsets.right;
+    return MAX((CGFloat)width, inset > 0.0 ? inset + 8.0 : 0.0);
+}
+
+#pragma mark - Looking around the screen
+
+static id NFBSend(id object, NSString* name) {
+    SEL selector = NSSelectorFromString(name);
+    if (object == nil || ![object respondsToSelector:selector]) return nil;
+    return ((id (*)(id, SEL))objc_msgSend)(object, selector);
+}
+
+static BOOL NFBBool(id object, NSString* name) {
+    SEL selector = NSSelectorFromString(name);
+    if (object == nil || ![object respondsToSelector:selector]) return NO;
+    return ((BOOL (*)(id, SEL))objc_msgSend)(object, selector);
+}
+
+static BOOL NFBViewVisible(UIView* view) {
+    if (view.window == nil) return NO;
+    for (UIView* walk = view; walk != nil; walk = walk.superview) {
+        if (walk.hidden || walk.alpha < 0.01) return NO;
+    }
+    return !CGRectIsEmpty(view.bounds);
+}
+
+static UIViewController* NFBFindController(UIViewController* root, Class cls, NSUInteger depth) {
+    if (root == nil || cls == Nil || depth > 30) return nil;
+    if ([root isKindOfClass:cls]) return root;
+    for (UIViewController* child in root.childViewControllers) {
+        UIViewController* found = NFBFindController(child, cls, depth + 1);
+        if (found != nil) return found;
+    }
+    return nil;
+}
+
+static UIControl* NFBFindControl(UIView* root, BOOL (^match)(UIControl* control), NSUInteger depth) {
+    if (root == nil || depth > 40 || root.hidden) return nil;
+    if ([root isKindOfClass:UIControl.class] && match((UIControl*)root)) return (UIControl*)root;
+    for (UIView* subview in root.subviews) {
+        UIControl* found = NFBFindControl(subview, match, depth + 1);
+        if (found != nil) return found;
+    }
+    return nil;
+}
+
+static NSSet<NSString*>* NFBBackLabels(void) {
+    static NSSet<NSString*>* labels;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        labels = [NSSet setWithArray:@[@"back", @"navigate up", @"返回", @"後退", @"上一頁",
+                                       @"戻る", @"뒤로", @"zurück", @"retour", @"atrás", @"volver",
+                                       @"indietro", @"voltar", @"назад", @"geri", @"wstecz",
+                                       @"kembali", @"tillbaka", @"natrag", @"رجوع"]];
+    });
+    return labels;
+}
+
+// The app lock covers the window with its own view; going back underneath it
+// would change screens the user can't see (and hasn't unlocked).
+static BOOL NFBPadlockShowing(UIWindow* window) {
+    for (UIView* view in window.subviews) {
+        if ([view.nextResponder isKindOfClass:AuthViewController.class] && NFBViewVisible(view)) return YES;
+    }
+    return NO;
+}
+
+static UIViewController* NFBTopPresented(UIViewController* root) {
+    UIViewController* top = root;
+    while (top.presentedViewController != nil && !top.presentedViewController.isBeingDismissed) {
+        top = top.presentedViewController;
+    }
+    return top;
+}
+
+// The deepest on-screen navigation controller that has something to go back to.
+static void NFBFindNavigation(UIViewController* controller, UINavigationController* __strong* best,
+                              NSUInteger depth) {
+    if (controller == nil || depth > 30 || !controller.isViewLoaded) return;
+    UIView* view = controller.view;
+    if (view.window == nil || view.hidden) return;
+    if ([controller isKindOfClass:UINavigationController.class]) {
+        UINavigationController* navigation = (UINavigationController*)controller;
+        if (navigation.viewControllers.count > 1 && navigation.transitionCoordinator == nil) {
+            *best = navigation;
+        }
+    }
+    for (UIViewController* child in controller.childViewControllers) {
+        NFBFindNavigation(child, best, depth + 1);
+    }
+}
+
+// The page's own leading bar button (Close, Cancel, ✕) when it is a plain
+// target/action item or wraps a button.
+static UIBarButtonItem* NFBLeadingBarItem(UIViewController* controller) {
+    UIViewController* page = controller;
+    if ([page isKindOfClass:UINavigationController.class]) {
+        page = ((UINavigationController*)page).topViewController;
+    }
+    UIBarButtonItem* item = page.navigationItem.leftBarButtonItems.firstObject;
+    if (item == nil || !item.enabled) return nil;
+    if ([item.customView isKindOfClass:UIControl.class]) {
+        return ((UIControl*)item.customView).enabled ? item : nil;
+    }
+    return (item.target != nil && item.action != NULL) ? item : nil;
+}
+
+static void NFBTriggerBarItem(UIBarButtonItem* item) {
+    if ([item.customView isKindOfClass:UIControl.class]) {
+        [(UIControl*)item.customView sendActionsForControlEvents:UIControlEventTouchUpInside];
+        return;
+    }
+    [UIApplication.sharedApplication sendAction:item.action to:item.target from:item forEvent:nil];
+}
+
+static UIControl* NFBBackButton(UIView* root, UIWindow* window) {
+    return NFBFindControl(root, ^BOOL(UIControl* control) {
+        if (!NFBViewVisible(control) || !control.enabled) return NO;
+        CGRect frame = [control convertRect:control.bounds toView:window];
+        if (CGRectGetMinY(frame) > 160.0 || CGRectGetMinX(frame) > CGRectGetWidth(window.bounds) * 0.3) return NO;
+        NSString* label = control.accessibilityLabel.lowercaseString;
+        NSString* identifier = control.accessibilityIdentifier.lowercaseString ?: @"";
+        return (label.length != 0 && [NFBBackLabels() containsObject:label]) ||
+               [identifier isEqualToString:@"back"] || [identifier hasSuffix:@"backbutton"] ||
+               [identifier hasSuffix:@"back_button"]; }, 0);
+}
+
+static UIAlertAction* NFBCancelAction(UIAlertController* alert) {
+    for (UIAlertAction* action in alert.actions) {
+        if (action.style == UIAlertActionStyleCancel && action.enabled) return action;
+    }
+    return nil;
+}
+
+static UIViewController* NFBAppNavigation(UIWindow* window) {
+    return NFBFindController(window.rootViewController,
+                             NSClassFromString(@"T1TabbedAppNavigationViewController"), 0);
+}
+
+static long long NFBSelectedTabIndex(UIViewController* appNavigation) {
+    SEL selector = NSSelectorFromString(@"selectedIndex");
+    if (![appNavigation respondsToSelector:selector]) return NSNotFound;
+    return ((long long (*)(id, SEL))objc_msgSend)(appNavigation, selector);
+}
+
+static BOOL NFBSelectFirstTab(UIViewController* appNavigation) {
+    UIViewController* tabBar = NFBFindController(appNavigation, NSClassFromString(@"T1TabBarViewController"), 0);
+    NSArray* tabViews = NFBSend(tabBar, @"tabViews");
+    SEL select = NSSelectorFromString(@"tabBarViewController:selectTabAtIndex:withView:");
+    if (tabBar != nil && tabViews.count != 0 && [appNavigation respondsToSelector:select]) {
+        // the same path a tap on the tab takes
+        ((void (*)(id, SEL, id, long long, id))objc_msgSend)(appNavigation, select, tabBar, 0, tabViews.firstObject);
+        return YES;
+    }
+    SEL home = NSSelectorFromString(@"handleHomePanelKeyCommand");
+    if ([appNavigation respondsToSelector:home]) {
+        ((void (*)(id, SEL))objc_msgSend)(appNavigation, home);
+        return YES;
+    }
+    return NO;
+}
+
+#pragma mark - Toast
+
+static void NFBShowToast(UIWindow* window, NSString* text) {
+    if (window == nil || text.length == 0) return;
+    static UILabel* current;
+    [current removeFromSuperview];
+
+    UILabel* label = [UILabel new];
+    label.text = text;
+    label.font = [UIFont systemFontOfSize:14.0 weight:UIFontWeightMedium];
+    label.textColor = UIColor.whiteColor;
+    label.backgroundColor = [UIColor colorWithWhite:0.1 alpha:0.9];
+    label.textAlignment = NSTextAlignmentCenter;
+    label.numberOfLines = 2;
+    label.layer.cornerRadius = 18.0;
+    label.layer.masksToBounds = YES;
+    label.userInteractionEnabled = NO;
+    label.layer.zPosition = 10000.0;
+    CGFloat maxWidth = CGRectGetWidth(window.bounds) - 64.0;
+    CGSize size = [label sizeThatFits:CGSizeMake(maxWidth - 32.0, CGFLOAT_MAX)];
+    CGFloat width = MIN(maxWidth, size.width + 32.0);
+    CGFloat height = MAX(36.0, size.height + 16.0);
+    CGFloat bottom = CGRectGetHeight(window.bounds) - window.safeAreaInsets.bottom - 96.0;
+    label.frame = CGRectMake((CGRectGetWidth(window.bounds) - width) / 2.0, bottom - height, width, height);
+    label.alpha = 0.0;
+    [window addSubview:label];
+    current = label;
+
+    [UIView animateWithDuration:0.2 animations:^{ label.alpha = 1.0; }];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(NFBBackExitWindow * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+                       [UIView animateWithDuration:0.25
+                           animations:^{ label.alpha = 0.0; }
+                           completion:^(__unused BOOL finished) {
+                               [label removeFromSuperview];
+                               if (current == label) current = nil;
+                           }];
+                   });
+}
+
+#pragma mark - The arrow
+
+@interface NFBBackArrowView : UIView
+@property (nonatomic, strong) UIImageView* chevron;
+@property (nonatomic, assign) BOOL armed;
+@end
+
+@implementation NFBBackArrowView
+
+- (instancetype)init {
+    self = [super initWithFrame:CGRectMake(0.0, 0.0, 40.0, 64.0)];
+    if (self) {
+        self.userInteractionEnabled = NO;
+        self.layer.cornerRadius = 20.0;
+        self.layer.zPosition = 10000.0;
+        self.backgroundColor = [UIColor colorWithWhite:0.08 alpha:0.82];
+        self.layer.shadowColor = UIColor.blackColor.CGColor;
+        self.layer.shadowOpacity = 0.25;
+        self.layer.shadowRadius = 6.0;
+        self.layer.shadowOffset = CGSizeZero;
+        _chevron = [[UIImageView alloc] initWithFrame:CGRectInset(self.bounds, 9.0, 20.0)];
+        _chevron.contentMode = UIViewContentModeScaleAspectFit;
+        _chevron.tintColor = UIColor.whiteColor;
+        [self addSubview:_chevron];
+        self.alpha = 0.0;
+    }
+    return self;
+}
+
+- (void)pointLeft:(BOOL)left {
+    UIImageSymbolConfiguration* config =
+        [UIImageSymbolConfiguration configurationWithPointSize:18.0
+                                                        weight:UIImageSymbolWeightBold];
+    self.chevron.image = [UIImage systemImageNamed:left ? @"chevron.left" : @"chevron.right"
+                                 withConfiguration:config];
+}
+
+// progress 0...1 toward going back; y is the finger's height
+- (void)updateWithProgress:(CGFloat)progress fromLeft:(BOOL)left y:(CGFloat)y inView:(UIView*)host {
+    progress = MAX(0.0, MIN(1.0, progress));
+    const CGFloat width = CGRectGetWidth(host.bounds);
+    const CGFloat half = CGRectGetHeight(self.bounds) / 2.0;
+    const CGFloat travel = -14.0 + 40.0 * progress; // starts tucked under the edge
+    const CGFloat x = left ? travel + 20.0 : width - travel - 20.0;
+    y = MAX(half + 8.0, MIN(CGRectGetHeight(host.bounds) - half - 8.0, y));
+    self.center = CGPointMake(x, y);
+    const CGFloat scale = 0.75 + 0.25 * progress;
+    self.transform = CGAffineTransformMakeScale(scale, scale);
+    self.alpha = 0.35 + 0.65 * progress;
+    self.chevron.alpha = self.armed ? 1.0 : 0.55;
+}
+
+@end
+
+#pragma mark - The gesture
+
+// Always wins against the gestures it overlaps with.
+@interface NFBBackPanGestureRecognizer : UIPanGestureRecognizer
+@property (nonatomic, assign) BOOL fromLeft;
+@end
+
+@implementation NFBBackPanGestureRecognizer
+- (BOOL)canPreventGestureRecognizer:(__unused UIGestureRecognizer*)prevented {
+    return YES;
+}
+- (BOOL)canBePreventedByGestureRecognizer:(__unused UIGestureRecognizer*)preventing {
+    return NO;
+}
+@end
+
+@interface NFBBackCoordinator : NSObject <UIGestureRecognizerDelegate>
+@property (nonatomic, weak) UIWindow* plannedWindow;
+@property (nonatomic, strong) NFBBackArrowView* arrow;
+@property (nonatomic, strong) UIImpactFeedbackGenerator* haptic;
+@property (nonatomic, strong) NSDate* exitArmedAt;
+@property (nonatomic, assign) BOOL keyboardShown;
++ (instancetype)shared;
+@end
+
+@implementation NFBBackCoordinator
+
++ (instancetype)shared {
+    static NFBBackCoordinator* shared;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ shared = [NFBBackCoordinator new]; });
+    return shared;
+}
+
+#pragma mark Back stack
+
+// What closes a page shown on top, given the page.
+- (NFBBackAction)actionForPresented:(UIViewController*)top target:(id __strong*)target {
+    if ([top isKindOfClass:UIAlertController.class]) {
+        if (NFBCancelAction((UIAlertController*)top) == nil) return NFBBackActionNone; // has to be answered
+        *target = top;
+        return NFBBackActionCancelAlert;
+    }
+
+    UINavigationController* navigation = nil;
+    NFBFindNavigation(top, &navigation, 0);
+    if (navigation != nil && !navigation.topViewController.navigationItem.hidesBackButton) {
+        *target = navigation;
+        return NFBBackActionPopPresented;
+    }
+
+    // Its own Close/Cancel: the composer asks to save or discard a draft there.
+    UIViewController* page = navigation.topViewController ?: top;
+    UIBarButtonItem* item = NFBLeadingBarItem(page);
+    if (item == nil && page != top) item = NFBLeadingBarItem(top);
+    if (item != nil) {
+        *target = item;
+        return NFBBackActionBarButton;
+    }
+
+    // Respect a page that doesn't want to be swiped away, like a sheet does.
+    UIPresentationController* presentation = top.presentationController;
+    id<UIAdaptivePresentationControllerDelegate> delegate = presentation.delegate;
+    BOOL refuses = top.isModalInPresentation;
+    if (!refuses && [delegate respondsToSelector:@selector(presentationControllerShouldDismiss:)]) {
+        refuses = ![delegate presentationControllerShouldDismiss:presentation];
+    }
+    if (refuses) {
+        if (![delegate respondsToSelector:@selector(presentationControllerDidAttemptToDismiss:)]) {
+            return NFBBackActionNone;
+        }
+        *target = top;
+        return NFBBackActionAttemptDismiss;
+    }
+    *target = top;
+    return NFBBackActionDismissPresented;
+}
+
+// Works out what back would do now. target receives what to act on.
+- (NFBBackAction)actionForWindow:(UIWindow*)window target:(id __strong*)target {
+    *target = nil;
+    if (window == nil || !NFBBackEnabled() || NFBPadlockShowing(window)) return NFBBackActionNone;
+
+    // 1. keyboard
+    if (self.keyboardShown) {
+        UIResponder* responder = NFBSend(window, @"firstResponder");
+        if (responder == nil || [responder conformsToProtocol:@protocol(UITextInput)]) {
+            *target = responder;
+            return NFBBackActionKeyboard;
+        }
+    }
+
+    UIViewController* root = window.rootViewController;
+    UIViewController* appNavigation = NFBAppNavigation(window);
+
+    // 2. side drawer
+    if (NFBBool(appNavigation, @"isDashOpen") &&
+        [appNavigation respondsToSelector:NSSelectorFromString(@"dismissDashAnimated:completion:")]) {
+        *target = appNavigation;
+        return NFBBackActionCloseDrawer;
+    }
+
+    // 3. something shown on top
+    UIViewController* top = NFBTopPresented(root);
+    if (top != nil && top != root && top.isViewLoaded && NFBViewVisible(top.view)) {
+        NSString* name = NSStringFromClass(top.class);
+        BOOL system = [name containsString:@"Keyboard"] || [name containsString:@"PictureInPicture"] ||
+                      [name hasPrefix:@"_UI"];
+        if (!system) return [self actionForPresented:top target:target];
+    }
+
+    // 4. previous page
+    UINavigationController* navigation = nil;
+    NFBFindNavigation(root, &navigation, 0);
+    if (navigation != nil) {
+        UIViewController* page = navigation.topViewController;
+        if (!page.navigationItem.hidesBackButton) {
+            *target = navigation;
+            return NFBBackActionPop;
+        }
+        UIBarButtonItem* item = NFBLeadingBarItem(page);
+        if (item != nil) {
+            *target = item;
+            return NFBBackActionBarButton;
+        }
+    }
+    UIControl* back = NFBBackButton(window, window);
+    if (back != nil) {
+        *target = back;
+        return NFBBackActionBackButton;
+    }
+
+    // 5. another tab
+    long long selected = NFBSelectedTabIndex(appNavigation);
+    if (selected != NSNotFound && selected > 0) {
+        *target = appNavigation;
+        return NFBBackActionFirstTab;
+    }
+
+    // 6. leave the app
+    if ([BHTSettings boolForKey:NFBBackGestureExitKey] && window.isKeyWindow) {
+        *target = window;
+        return NFBBackActionExitApp;
+    }
+    return NFBBackActionNone;
+}
+
+- (void)performAction:(NFBBackAction)action target:(id)target window:(UIWindow*)window {
+    if (action != NFBBackActionExitApp) self.exitArmedAt = nil;
+    switch (action) {
+        case NFBBackActionKeyboard:
+            if ([target isKindOfClass:UIResponder.class] && [target resignFirstResponder]) break;
+            [window endEditing:YES];
+            break;
+        case NFBBackActionCloseDrawer:
+            ((void (*)(id, SEL, BOOL, id))objc_msgSend)(target, NSSelectorFromString(@"dismissDashAnimated:completion:"),
+                                                        YES, nil);
+            break;
+        case NFBBackActionCancelAlert: {
+            UIAlertController* alert = target;
+            UIAlertAction* cancel = NFBCancelAction(alert);
+            void (^handler)(UIAlertAction*) = nil;
+            @try {
+                handler = [cancel valueForKey:@"handler"];
+            } @catch (__unused NSException* exception) {
+            }
+            [alert dismissViewControllerAnimated:YES
+                                      completion:^{
+                                          if (handler != nil) handler(cancel);
+                                      }];
+            break;
+        }
+        case NFBBackActionPopPresented:
+        case NFBBackActionPop:
+            [(UINavigationController*)target popViewControllerAnimated:YES];
+            break;
+        case NFBBackActionBarButton:
+            NFBTriggerBarItem(target);
+            break;
+        case NFBBackActionDismissPresented: {
+            UIViewController* presented = target;
+            UIPresentationController* presentation = presented.presentationController;
+            id<UIAdaptivePresentationControllerDelegate> delegate = presentation.delegate;
+            // tell it the way a swipe-down on a sheet would
+            if ([delegate respondsToSelector:@selector(presentationControllerWillDismiss:)]) {
+                [delegate presentationControllerWillDismiss:presentation];
+            }
+            [presented dismissViewControllerAnimated:YES
+                                          completion:^{
+                                              if ([delegate respondsToSelector:@selector(presentationControllerDidDismiss:)]) {
+                                                  [delegate presentationControllerDidDismiss:presentation];
+                                              }
+                                          }];
+            break;
+        }
+        case NFBBackActionAttemptDismiss: {
+            UIPresentationController* presentation = ((UIViewController*)target).presentationController;
+            [presentation.delegate presentationControllerDidAttemptToDismiss:presentation];
+            break;
+        }
+        case NFBBackActionBackButton:
+            [(UIControl*)target sendActionsForControlEvents:UIControlEventTouchUpInside];
+            break;
+        case NFBBackActionFirstTab:
+            NFBSelectFirstTab(target);
+            break;
+        case NFBBackActionExitApp:
+            if (self.exitArmedAt != nil && -self.exitArmedAt.timeIntervalSinceNow < NFBBackExitWindow) {
+                self.exitArmedAt = nil;
+                // same as pressing the home button: the app goes to the background
+                SEL suspend = NSSelectorFromString(@"suspend");
+                if ([UIApplication.sharedApplication respondsToSelector:suspend]) {
+                    ((void (*)(id, SEL))objc_msgSend)(UIApplication.sharedApplication, suspend);
+                }
+            } else {
+                self.exitArmedAt = [NSDate date];
+                NFBShowToast(window, [[BHTBundle sharedBundle] localizedStringForKey:@"ANDROID_BACK_GESTURE_EXIT_TOAST"]);
+            }
+            break;
+        case NFBBackActionNone:
+            break;
+    }
+}
+
+#pragma mark Gesture recognizer delegate
+
+- (BOOL)isOurs:(UIGestureRecognizer*)recognizer {
+    return [recognizer isKindOfClass:NFBBackPanGestureRecognizer.class];
+}
+
+- (BOOL)gestureRecognizer:(UIGestureRecognizer*)recognizer shouldReceiveTouch:(UITouch*)touch {
+    UIWindow* window = (UIWindow*)recognizer.view;
+    if (![window isKindOfClass:UIWindow.class] || !NFBBackEnabled()) return NO;
+    if (recognizer.numberOfTouches > 0) return NO;
+    CGPoint point = [touch locationInView:window];
+    const CGFloat width = CGRectGetWidth(window.bounds);
+    const NSInteger sides = NFBBackSides();
+    BOOL left = sides != 2 && point.x <= NFBBackZone(window, YES);
+    BOOL right = sides != 1 && point.x >= width - NFBBackZone(window, NO);
+    if (!left && !right) return NO;
+    id target = nil;
+    if ([self actionForWindow:window target:&target] == NFBBackActionNone) return NO;
+    ((NFBBackPanGestureRecognizer*)recognizer).fromLeft = left;
+    self.plannedWindow = window;
+    return YES;
+}
+
+// Only a sideways drag toward the middle of the screen; anything else (like a
+// vertical scroll that happens to start at the edge) fails at once.
+- (BOOL)gestureRecognizerShouldBegin:(UIGestureRecognizer*)recognizer {
+    if (![self isOurs:recognizer] || self.plannedWindow != recognizer.view) return NO;
+    NFBBackPanGestureRecognizer* pan = (NFBBackPanGestureRecognizer*)recognizer;
+    CGPoint translation = [pan translationInView:pan.view];
+    CGPoint velocity = [pan velocityInView:pan.view];
+    CGFloat inward = pan.fromLeft ? translation.x : -translation.x;
+    CGFloat inwardVelocity = pan.fromLeft ? velocity.x : -velocity.x;
+    if (inward <= 0.0 && inwardVelocity <= 0.0) return NO;
+    return fabs(translation.x) >= fabs(translation.y) * 0.8 || fabs(velocity.x) >= fabs(velocity.y);
+}
+
+- (BOOL)gestureRecognizer:(__unused UIGestureRecognizer*)recognizer
+    shouldRecognizeSimultaneouslyWithGestureRecognizer:(__unused UIGestureRecognizer*)other {
+    return NO;
+}
+
+// Everything else that saw this touch waits until the back swipe has failed.
+- (BOOL)gestureRecognizer:(__unused UIGestureRecognizer*)recognizer
+    shouldBeRequiredToFailByGestureRecognizer:(UIGestureRecognizer*)other {
+    return ![self isOurs:other];
+}
+
+- (BOOL)gestureRecognizer:(__unused UIGestureRecognizer*)recognizer
+    shouldRequireFailureOfGestureRecognizer:(__unused UIGestureRecognizer*)other {
+    return NO;
+}
+
+#pragma mark Following the finger
+
+- (void)panned:(NFBBackPanGestureRecognizer*)pan {
+    UIWindow* window = (UIWindow*)pan.view;
+    CGPoint translation = [pan translationInView:window];
+    CGFloat inward = pan.fromLeft ? translation.x : -translation.x;
+    CGFloat y = [pan locationInView:window].y;
+    switch (pan.state) {
+        case UIGestureRecognizerStateBegan: {
+            if (self.arrow == nil) self.arrow = [NFBBackArrowView new];
+            if (self.haptic == nil) {
+                self.haptic = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleLight];
+            }
+            [self.haptic prepare];
+            [self.arrow.layer removeAllAnimations];
+            self.arrow.armed = NO;
+            [self.arrow pointLeft:pan.fromLeft];
+            [window addSubview:self.arrow];
+            [self.arrow updateWithProgress:inward / NFBBackCommit fromLeft:pan.fromLeft y:y inView:window];
+            break;
+        }
+        case UIGestureRecognizerStateChanged: {
+            BOOL armed = inward >= NFBBackCommit;
+            if (armed != self.arrow.armed) {
+                self.arrow.armed = armed;
+                if (armed) [self.haptic impactOccurred];
+            }
+            [self.arrow updateWithProgress:inward / NFBBackCommit fromLeft:pan.fromLeft y:y inView:window];
+            break;
+        }
+        case UIGestureRecognizerStateEnded: {
+            CGFloat velocity = [pan velocityInView:window].x * (pan.fromLeft ? 1.0 : -1.0);
+            BOOL commit = inward >= NFBBackCommit || (velocity >= NFBBackFling && inward >= NFBBackFlingMin);
+            // drifted back toward the edge after arming: cancelled, like Android
+            if (velocity < -300.0 && inward < NFBBackCommit * 1.5) commit = NO;
+            [self hideArrowCommitted:commit fromLeft:pan.fromLeft];
+            if (commit) {
+                // the screen may have changed since the finger went down
+                id target = nil;
+                NFBBackAction action = [self actionForWindow:window target:&target];
+                [self performAction:action target:target window:window];
+            }
+            break;
+        }
+        case UIGestureRecognizerStateCancelled:
+        case UIGestureRecognizerStateFailed:
+            [self hideArrowCommitted:NO fromLeft:pan.fromLeft];
+            break;
+        default:
+            break;
+    }
+}
+
+- (void)hideArrowCommitted:(BOOL)committed fromLeft:(BOOL)left {
+    NFBBackArrowView* arrow = self.arrow;
+    if (arrow.superview == nil) return;
+    [UIView animateWithDuration:committed ? 0.18 : 0.22
+        delay:0.0
+        options:UIViewAnimationOptionBeginFromCurrentState
+        animations:^{
+            CGPoint center = arrow.center;
+            center.x += (left ? -1.0 : 1.0) * (committed ? 0.0 : 40.0);
+            arrow.center = center;
+            arrow.transform = committed ? CGAffineTransformMakeScale(1.15, 1.15) : CGAffineTransformMakeScale(0.6, 0.6);
+            arrow.alpha = 0.0;
+        }
+        completion:^(__unused BOOL finished) {
+            if (arrow.alpha < 0.01) [arrow removeFromSuperview];
+        }];
+}
+
+#pragma mark Windows and keyboard
+
+- (void)attachToWindow:(UIWindow*)window {
+    if (![window isKindOfClass:UIWindow.class]) return;
+    if (objc_getAssociatedObject(window, NFBBackAttachedKey) != nil) return;
+    // only app windows: not the keyboard, FLEX, toasts or other overlays
+    if (window.windowLevel != UIWindowLevelNormal) return;
+    NSString* name = NSStringFromClass(window.class);
+    if ([name containsString:@"Keyboard"] || [name containsString:@"TextEffects"] ||
+        [name containsString:@"Toast"] || [name containsString:@"FLEX"]) {
+        return;
+    }
+    NFBBackPanGestureRecognizer* pan = [[NFBBackPanGestureRecognizer alloc] initWithTarget:self
+                                                                                    action:@selector(panned:)];
+    pan.maximumNumberOfTouches = 1;
+    pan.delegate = self;
+    pan.cancelsTouchesInView = YES;
+    pan.delaysTouchesBegan = NO;
+    [window addGestureRecognizer:pan];
+    objc_setAssociatedObject(window, NFBBackAttachedKey, pan, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+}
+
+- (void)windowChanged:(NSNotification*)notification {
+    [self attachToWindow:notification.object];
+}
+
+- (void)keyboardShown:(__unused NSNotification*)notification {
+    self.keyboardShown = YES;
+}
+
+- (void)keyboardHidden:(__unused NSNotification*)notification {
+    self.keyboardShown = NO;
+}
+
+@end
+
+__attribute__((constructor)) static void NFBInstallBackGesture(void) {
+    NFBBackCoordinator* coordinator = NFBBackCoordinator.shared;
+    NSNotificationCenter* center = NSNotificationCenter.defaultCenter;
+    for (NSNotificationName name in @[UIWindowDidBecomeKeyNotification, UIWindowDidBecomeVisibleNotification]) {
+        [center addObserver:coordinator selector:@selector(windowChanged:) name:name object:nil];
+    }
+    [center addObserver:coordinator selector:@selector(keyboardShown:) name:UIKeyboardDidShowNotification object:nil];
+    [center addObserver:coordinator selector:@selector(keyboardHidden:) name:UIKeyboardWillHideNotification object:nil];
+}

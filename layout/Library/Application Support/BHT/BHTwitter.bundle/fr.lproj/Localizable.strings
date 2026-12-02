@@ -22,6 +22,17 @@
 "SHOW_SCROLL_INDICATOR_TITLE" = "Toujours afficher la barre de défilement";
 "IPAD_SPLIT_VIEW_TITLE" = "Activer la vue partagée sur iPad";
 "IPAD_SPLIT_VIEW_DETAIL" = "Permet d’utiliser Twitter en vue partagée sur iPad (et sur l’iPhone Duo), avec un Tweet ouvert d’un côté et votre fil de l’autre.";
+"ANDROID_BACK_GESTURE_TITLE" = "Android-style back gesture";
+"ANDROID_BACK_GESTURE_DETAIL" = "Swipe in from the left or right edge of the screen to go back anywhere: hide the keyboard, close the side menu, a sheet or the media viewer, go to the previous page, then back to Home.";
+"ANDROID_BACK_GESTURE_SIDES_TITLE" = "Back gesture edges";
+"ANDROID_BACK_GESTURE_SIDES_BOTH" = "Left and right";
+"ANDROID_BACK_GESTURE_SIDES_LEFT" = "Left only";
+"ANDROID_BACK_GESTURE_SIDES_RIGHT" = "Right only";
+"ANDROID_BACK_GESTURE_WIDTH_TITLE" = "Back gesture edge width";
+"ANDROID_BACK_GESTURE_WIDTH_FORMAT" = "%ld pt";
+"ANDROID_BACK_GESTURE_EXIT_TITLE" = "Swipe back twice to leave";
+"ANDROID_BACK_GESTURE_EXIT_DETAIL" = "On Home with nothing left to go back to, swipe back twice to leave the app. When off, the left edge opens the side menu there as usual.";
+"ANDROID_BACK_GESTURE_EXIT_TOAST" = "Swipe back again to leave";
 
 /* appearance */
 
