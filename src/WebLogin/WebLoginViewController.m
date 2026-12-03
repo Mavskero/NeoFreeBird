@@ -43,6 +43,38 @@ static NSString* const kWebLoginScannerJS =
      "const handle = /^\\/([a-zA-Z0-9_]{1,15})\\/?$/.exec(profile?.getAttribute('href') ?? '')?.[1];"
      "return handle ?? null;";
 
+// Mavskero fork: X's login page is a React app whose controlled inputs fight iOS
+// text input. Pinyin (marked text), autocorrect and predictive text make the
+// username field repeat characters. Turn those off for login inputs and give the
+// account field an ASCII (email) keyboard so no composition happens.
+static NSString* const kWebLoginInputFixJS =
+    @"(() => {"
+     "  const plain = ['text', 'email', 'tel', 'search', 'url'];"
+     "  const account = /username|email|phone|tel/i;"
+     "  const fix = el => {"
+     "    if (!(el instanceof HTMLInputElement) || el.dataset.nfbInputFixed) return;"
+     "    if (!plain.includes((el.getAttribute('type') || 'text').toLowerCase())) return;"
+     "    el.dataset.nfbInputFixed = '1';"
+     "    el.setAttribute('autocorrect', 'off');"
+     "    el.setAttribute('autocapitalize', 'none');"
+     "    el.setAttribute('spellcheck', 'false');"
+     "    const hint = `${el.getAttribute('autocomplete') || ''} ${el.name || ''}`;"
+     "    if (!el.hasAttribute('inputmode') && (account.test(hint) || el.name === 'text')) {"
+     "      el.setAttribute('inputmode', 'email');"
+     "    }"
+     "  };"
+     "  const scan = node => {"
+     "    if (node.nodeType !== 1) return;"
+     "    fix(node);"
+     "    node.querySelectorAll('input').forEach(fix);"
+     "  };"
+     "  new MutationObserver(records => {"
+     "    for (const record of records) record.addedNodes.forEach(scan);"
+     "  }).observe(document.documentElement, {childList: true, subtree: true});"
+     "  document.addEventListener('focusin', event => fix(event.target), true);"
+     "  scan(document.documentElement);"
+     "})();";
+
 static NSString* loginSiteForHost(NSString* host) {
     NSString* domain = host.lowercaseString;
     if ([domain isEqualToString:@"x.com"] || [domain hasSuffix:@".x.com"]) {
@@ -156,8 +188,11 @@ static id accountWithUsernameAndUserID(Class accountClass, NSString* username,
     return account;
 }
 
-@interface WebLoginViewController () <WKNavigationDelegate, WKHTTPCookieStoreObserver>
+@interface WebLoginViewController () <WKNavigationDelegate, WKUIDelegate, WKHTTPCookieStoreObserver>
 @property (nonatomic, strong) WKWebView* webView;
+// window.open target (Sign in with Google / Apple), shown in a sheet.
+@property (nonatomic, weak) WKWebView* popupWebView;
+@property (nonatomic, weak) UIViewController* popupController;
 @property (nonatomic, strong) NSTimer* pollTimer;
 @property (nonatomic, strong) WKHTTPCookieStore* observedCookieStore;
 @property (nonatomic, assign) BOOL asRootScreen;
@@ -224,8 +259,13 @@ static id accountWithUsernameAndUserID(Class accountClass, NSString* username,
     WKWebViewConfiguration* cfg = [[WKWebViewConfiguration alloc] init];
     // Make sure the webview is always logged out, otherwise it'll duplicate the existing session
     cfg.websiteDataStore = [WKWebsiteDataStore nonPersistentDataStore];
+    [cfg.userContentController
+        addUserScript:[[WKUserScript alloc] initWithSource:kWebLoginInputFixJS
+                                             injectionTime:WKUserScriptInjectionTimeAtDocumentEnd
+                                          forMainFrameOnly:NO]];
     self.webView = [[WKWebView alloc] initWithFrame:self.view.bounds configuration:cfg];
     self.webView.navigationDelegate = self;
+    self.webView.UIDelegate = self;
     self.webView.customUserAgent = kWebLoginUserAgent;
     if (@available(iOS 16.4, *)) {
         self.webView.inspectable = YES;
@@ -271,6 +311,7 @@ static id accountWithUsernameAndUserID(Class accountClass, NSString* username,
 
 - (void)cancelTapped {
     self.finished = YES;
+    [self closePopup];
     [self stopSessionMonitoring];
     [self.webView stopLoading];
     [self dismissViewControllerAnimated:YES completion:nil];
@@ -280,6 +321,58 @@ static id accountWithUsernameAndUserID(Class accountClass, NSString* username,
 
 - (void)webView:(WKWebView*)webView didFinishNavigation:(WKNavigation*)navigation {
     [self checkForSession];
+}
+
+#pragma mark - Popups
+
+// Sign in with Google / Apple open their consent page with window.open and report
+// back to window.opener. Without a UI delegate WebKit drops the popup, so the
+// buttons did nothing. The popup has to use the configuration WebKit passes in.
+- (WKWebView*)webView:(WKWebView*)webView
+    createWebViewWithConfiguration:(WKWebViewConfiguration*)configuration
+               forNavigationAction:(WKNavigationAction*)navigationAction
+                    windowFeatures:(WKWindowFeatures*)windowFeatures {
+    if (self.finished || !self.view.window) {
+        return nil;
+    }
+    [self closePopup];
+
+    WKWebView* popup = [[WKWebView alloc] initWithFrame:CGRectZero configuration:configuration];
+    popup.customUserAgent = webView.customUserAgent;
+    popup.UIDelegate = self;
+    if (@available(iOS 16.4, *)) {
+        popup.inspectable = YES;
+    }
+
+    UIViewController* content = [[UIViewController alloc] init];
+    content.view = popup;
+    content.navigationItem.leftBarButtonItem =
+        [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemClose
+                                                      target:self
+                                                      action:@selector(closePopup)];
+    UINavigationController* nav = [[UINavigationController alloc] initWithRootViewController:content];
+    // A sheet keeps the login page in its window, so its session polling keeps running.
+    nav.modalPresentationStyle = UIModalPresentationPageSheet;
+
+    self.popupWebView = popup;
+    self.popupController = nav;
+    [self presentViewController:nav animated:YES completion:nil];
+    return popup;
+}
+
+- (void)webViewDidClose:(WKWebView*)webView {
+    if (webView == self.popupWebView) {
+        [self closePopup];
+    }
+}
+
+- (void)closePopup {
+    UIViewController* popup = self.popupController;
+    self.popupController = nil;
+    self.popupWebView = nil;
+    if (popup.presentingViewController && !popup.isBeingDismissed) {
+        [popup.presentingViewController dismissViewControllerAnimated:YES completion:nil];
+    }
 }
 
 #pragma mark - Session capture
@@ -398,6 +491,11 @@ static id accountWithUsernameAndUserID(Class accountClass, NSString* username,
 
     self.finished = YES;
     [self stopSessionMonitoring];
+    if (self.popupController.presentingViewController) {
+        [self.popupController.presentingViewController dismissViewControllerAnimated:NO completion:nil];
+    }
+    self.popupController = nil;
+    self.popupWebView = nil;
     if (self.presentingViewController) {
         [self dismissViewControllerAnimated:YES
                                  completion:^{
