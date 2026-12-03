@@ -55,7 +55,10 @@ static NSDictionary<NSString*, NSDictionary*>* BHTSettingsPages(void) {
                     },
                     @{@"key": @"android_back_gesture_exit",
                       @"parentKey": @"android_back_gesture",
-                      @"default": @NO}
+                      @"default": @YES},
+                    @{@"key": @"android_back_gesture_haptics",
+                      @"parentKey": @"android_back_gesture",
+                      @"default": @YES}
                 ]
             },
             @"appearance": @{

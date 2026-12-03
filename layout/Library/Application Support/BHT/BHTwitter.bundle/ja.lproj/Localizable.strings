@@ -23,16 +23,18 @@
 "IPAD_SPLIT_VIEW_TITLE" = "iPadの分割表示を有効にする";
 "IPAD_SPLIT_VIEW_DETAIL" = "iPad（およびiPhone Duo）でTwitterを分割表示で使用できるようになります。これにより、画面の片側でツイートを開いたまま、もう片側でタイムラインを表示しておくことができます。";
 "ANDROID_BACK_GESTURE_TITLE" = "Android 風の戻るジェスチャ";
-"ANDROID_BACK_GESTURE_DETAIL" = "画面の左端または右端から内側にスワイプして戻ります：キーボードを閉じる、サイドメニュー・シート・メディアビューアを閉じる、前のページに戻る、最後にホームへ。";
+"ANDROID_BACK_GESTURE_DETAIL" = "画面の左端または右端から内側へスワイプして戻る：キーボード、サイドメニュー、シートやメディアビューアを閉じ、前のページへ、ホームへ戻り、最後にタイムラインの先頭へ移動して更新します。サイドメニューを開く標準のスワイプは無効です（プロフィール画像のタップで開けます）。";
 "ANDROID_BACK_GESTURE_SIDES_TITLE" = "ジェスチャの端";
 "ANDROID_BACK_GESTURE_SIDES_BOTH" = "左右両方";
 "ANDROID_BACK_GESTURE_SIDES_LEFT" = "左のみ";
 "ANDROID_BACK_GESTURE_SIDES_RIGHT" = "右のみ";
 "ANDROID_BACK_GESTURE_WIDTH_TITLE" = "ジェスチャの端の幅";
 "ANDROID_BACK_GESTURE_WIDTH_FORMAT" = "%ld pt";
-"ANDROID_BACK_GESTURE_EXIT_TITLE" = "2 回戻るとアプリを閉じる";
-"ANDROID_BACK_GESTURE_EXIT_DETAIL" = "ホームで戻る先がないとき、2 回戻るとアプリを閉じます。オフのときは、ホームで左端からスワイプすると通常どおりサイドメニューが開きます。";
-"ANDROID_BACK_GESTURE_EXIT_TOAST" = "もう一度戻ると閉じます";
+"ANDROID_BACK_GESTURE_EXIT_TITLE" = "更新後にもう一度スワイプで終了";
+"ANDROID_BACK_GESTURE_EXIT_DETAIL" = "戻るジェスチャーでホームのタイムラインを先頭に戻して更新した後、3 秒以内にもう一度スワイプするとアプリを終了します。";
+"ANDROID_BACK_GESTURE_EXIT_TOAST" = "もう一度スワイプで終了";
+"ANDROID_BACK_GESTURE_HAPTICS_DETAIL" = "離すと戻る位置に達したときに軽く、タイムラインを更新したときに強めに振動します。";
+"ANDROID_BACK_GESTURE_HAPTICS_TITLE" = "戻るジェスチャーの触覚フィードバック";
 
 /* appearance */
 

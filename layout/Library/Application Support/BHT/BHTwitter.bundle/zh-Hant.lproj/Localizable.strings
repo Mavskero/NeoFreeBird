@@ -23,16 +23,18 @@
 "IPAD_SPLIT_VIEW_TITLE" = "啟用 iPad 分割顯示";
 "IPAD_SPLIT_VIEW_DETAIL" = "允許你在 iPad（以及 iPhone Duo）上使用 Twitter 的分割顯示功能，讓你可以在畫面一側開啟推文，同時在另一側瀏覽時間軸。";
 "ANDROID_BACK_GESTURE_TITLE" = "Android 式返回手勢";
-"ANDROID_BACK_GESTURE_DETAIL" = "從螢幕左側或右側邊緣向內滑動即可返回：收起鍵盤、關閉側邊選單、彈出頁面或媒體檢視器、返回上一頁，最後回到首頁。";
+"ANDROID_BACK_GESTURE_DETAIL" = "從螢幕左側或右側邊緣向內滑動即可返回：收起鍵盤、關閉側邊選單、彈出頁面或媒體檢視器、返回上一頁、回到首頁，最後回到時間軸頂部並重新整理。原版滑動展開側邊選單的手勢已關閉，點頭像仍可開啟。";
 "ANDROID_BACK_GESTURE_SIDES_TITLE" = "返回手勢邊緣";
 "ANDROID_BACK_GESTURE_SIDES_BOTH" = "左右兩側";
 "ANDROID_BACK_GESTURE_SIDES_LEFT" = "僅左側";
 "ANDROID_BACK_GESTURE_SIDES_RIGHT" = "僅右側";
 "ANDROID_BACK_GESTURE_WIDTH_TITLE" = "返回手勢邊緣寬度";
 "ANDROID_BACK_GESTURE_WIDTH_FORMAT" = "%ld pt";
-"ANDROID_BACK_GESTURE_EXIT_TITLE" = "連續返回兩次離開";
-"ANDROID_BACK_GESTURE_EXIT_DETAIL" = "在首頁且無處可返回時，連續返回兩次離開 App。關閉時，在首頁從左邊緣滑動照常開啟側邊選單。";
-"ANDROID_BACK_GESTURE_EXIT_TOAST" = "再返回一次即可離開";
+"ANDROID_BACK_GESTURE_EXIT_TITLE" = "重新整理後再滑一次離開";
+"ANDROID_BACK_GESTURE_EXIT_DETAIL" = "返回手勢將首頁時間軸捲回頂部並重新整理後，3 秒內再滑一次即離開應用程式。";
+"ANDROID_BACK_GESTURE_EXIT_TOAST" = "再滑一次離開";
+"ANDROID_BACK_GESTURE_HAPTICS_DETAIL" = "滑到放開即可返回的位置時輕震一下，重新整理時間軸時再重震一下。";
+"ANDROID_BACK_GESTURE_HAPTICS_TITLE" = "返回手勢觸覺回饋";
 
 /* appearance */
 

@@ -17,15 +17,21 @@
 //    3. something shown on top (an alert, menu, sheet, media viewer, the
 //       composer): cancel it, go back inside it, or close it the way its own
 //       Close/Cancel button would (so "discard this post?" still asks)
-//    4. go back to the previous page. On a tweet's comments the edge matters:
+//    4. a tweet open in the split column (wide screens): from the right edge,
+//       back one page inside the column, then close it; from the left edge, or
+//       rightward from the column's own left edge (the divider), close it
+//    5. go back to the previous page. On a tweet's comments the edge matters:
 //       from the right, one comment page at a time (the last one closes the
 //       comments); from the left, all the comment pages at once, back to the
 //       page the tweet was opened from
-//    5. on another tab: go to the first tab (Home)
-//    6. at the very start, if turned on: swipe again within 2 seconds to leave
+//    6. on another tab: go to the first tab (Home)
+//    7. on Home: scroll the timeline to the top and refresh it
+//    8. right after that, if turned on: swipe once more to leave the app
 //
-//  With nothing to go back to, the touch is left alone, so X's own drawer
-//  swipe still works on Home.
+//  X's own swipes that open the side drawer (from the edge or from the middle
+//  of the screen) are turned off while this is on; the profile picture still
+//  opens it. A light tap marks the point where letting go goes back, and a
+//  firmer one the refresh (both can be turned off).
 //
 
 #import <UIKit/UIKit.h>
@@ -39,11 +45,13 @@ static NSString* const NFBBackGestureKey = @"android_back_gesture";
 static NSString* const NFBBackGestureSidesKey = @"android_back_gesture_sides";
 static NSString* const NFBBackGestureWidthKey = @"android_back_gesture_width";
 static NSString* const NFBBackGestureExitKey = @"android_back_gesture_exit";
+static NSString* const NFBBackGestureHapticsKey = @"android_back_gesture_haptics";
 
 static const CGFloat NFBBackCommit = 64.0;   // drag needed to go back
 static const CGFloat NFBBackFling = 900.0;   // or a quick flick...
 static const CGFloat NFBBackFlingMin = 24.0; // ...of at least this much
-static const NSTimeInterval NFBBackExitWindow = 2.0;
+// as long as the "swipe again to leave" notice stays on screen
+static const NSTimeInterval NFBBackExitWindow = 3.0;
 static const void* NFBBackAttachedKey = &NFBBackAttachedKey;
 
 typedef NS_ENUM(NSInteger, NFBBackAction) {
@@ -57,6 +65,9 @@ typedef NS_ENUM(NSInteger, NFBBackAction) {
     NFBBackActionAttemptDismiss,
     NFBBackActionPop,
     NFBBackActionPopToPage,
+    NFBBackActionSplitPop,
+    NFBBackActionCloseSplit,
+    NFBBackActionRefreshHome,
     NFBBackActionBackButton,
     NFBBackActionFirstTab,
     NFBBackActionExitApp,
@@ -113,6 +124,98 @@ static UIViewController* NFBFindController(UIViewController* root, Class cls, NS
 }
 
 // A tweet's comments page (the page a tweet opens to, and every reply opened from it).
+static BOOL NFBHaptics(void) {
+    return [BHTSettings boolForKey:NFBBackGestureHapticsKey];
+}
+
+#pragma mark - The tweet split column (SplitTweetView)
+
+// SplitTweetView keeps a BHTSplitTweetState on its host / X's split controller.
+extern id BHTTweetState(id object);
+
+// The state of a tweet open in the split column of this window, or nil.
+static id NFBOpenSplit(UIWindow* window) {
+    UIViewController* root = window.rootViewController;
+    UIViewController* owner = NFBFindController(root, NSClassFromString(@"BHTSplitTweetHostController"), 0)
+                                  ?: NFBFindController(root, NSClassFromString(@"T1AppSplitViewController"), 0);
+    id state = owner != nil ? BHTTweetState(owner) : nil;
+    if (state == nil) return nil;
+    @try {
+        if (![[state valueForKey:@"active"] boolValue] || [[state valueForKey:@"collapsed"] boolValue]) return nil;
+        UINavigationController* detail = [state valueForKey:@"detail"];
+        if (![detail isKindOfClass:UINavigationController.class] || !detail.isViewLoaded ||
+            detail.view.window != window || !NFBViewVisible(detail.view)) {
+            return nil;
+        }
+    } @catch (__unused NSException* exception) {
+        return nil;
+    }
+    return state;
+}
+
+static UINavigationController* NFBSplitDetail(id state) {
+    return [state valueForKey:@"detail"];
+}
+
+// Where the split column starts, in window coordinates (NAN without one).
+static CGFloat NFBSplitDividerX(UIWindow* window) {
+    id state = NFBOpenSplit(window);
+    if (state == nil) return NAN;
+    UIView* detail = NFBSplitDetail(state).view;
+    return CGRectGetMinX([detail convertRect:detail.bounds toView:window]);
+}
+
+#pragma mark - The timeline
+
+// X's pull-to-refresh control of the timeline on screen: the one whose list
+// covers the most of the window (Home's For you / Following pager keeps the
+// other list off screen).
+static UIControl* NFBTimelineRefreshControl(UIWindow* window, UIScrollView* __strong* list) {
+    Class controlClass = NSClassFromString(@"TFNPullToRefreshControl");
+    if (controlClass == Nil) return nil;
+    __block UIControl* best = nil;
+    __block UIScrollView* bestList = nil;
+    __block CGFloat bestArea = 0.0;
+    __block void (^walk)(UIView*, NSUInteger);
+    __weak __block void (^weakWalk)(UIView*, NSUInteger);
+    weakWalk = walk = ^(UIView* view, NSUInteger depth) {
+        if (depth > 40 || view.hidden || view.alpha < 0.01) return;
+        if ([view isKindOfClass:controlClass] && [view.superview isKindOfClass:UIScrollView.class]) {
+            UIScrollView* scroll = (UIScrollView*)view.superview;
+            CGRect frame = CGRectIntersection([scroll convertRect:scroll.bounds toView:window], window.bounds);
+            CGFloat area = CGRectIsNull(frame) ? 0.0 : CGRectGetWidth(frame) * CGRectGetHeight(frame);
+            if (NFBViewVisible(scroll) && area > bestArea) {
+                best = (UIControl*)view;
+                bestList = scroll;
+                bestArea = area;
+            }
+            return;
+        }
+        for (UIView* subview in view.subviews) weakWalk(subview, depth + 1);
+    };
+    walk(window, 0);
+    if (list != NULL) *list = bestList;
+    return best;
+}
+
+// The same as pulling the list down past the top: X loads the newest posts.
+static void NFBRefreshTimeline(UIControl* control, UIScrollView* list) {
+    CGPoint top = CGPointMake(list.contentOffset.x, -list.adjustedContentInset.top);
+    [list setContentOffset:top animated:NO];
+    BOOL loading = NO;
+    SEL loadingSelector = NSSelectorFromString(@"loading");
+    if ([control respondsToSelector:loadingSelector]) {
+        loading = ((BOOL (*)(id, SEL))objc_msgSend)(control, loadingSelector);
+    }
+    if (loading) return;
+    SEL begin = NSSelectorFromString(@"_beginRefreshingFromScrollView:");
+    if ([control respondsToSelector:begin]) {
+        ((void (*)(id, SEL, id))objc_msgSend)(control, begin, list);
+    } else {
+        [control sendActionsForControlEvents:UIControlEventValueChanged];
+    }
+}
+
 static BOOL NFBIsConversationPage(UIViewController* page) {
     static NSArray<Class>* classes;
     static dispatch_once_t once;
@@ -318,6 +421,8 @@ static void NFBShowToast(UIWindow* window, NSString* text) {
 #pragma mark - The arrow
 
 @interface NFBBackArrowView : UIView
+// where a swipe going right starts from (0, or the split column's divider)
+@property (nonatomic, assign) CGFloat originX;
 @property (nonatomic, strong) UIImageView* chevron;
 @property (nonatomic, assign) BOOL armed;
 @end
@@ -358,7 +463,7 @@ static void NFBShowToast(UIWindow* window, NSString* text) {
     const CGFloat width = CGRectGetWidth(host.bounds);
     const CGFloat half = CGRectGetHeight(self.bounds) / 2.0;
     const CGFloat travel = -14.0 + 40.0 * progress; // starts tucked under the edge
-    const CGFloat x = left ? travel + 20.0 : width - travel - 20.0;
+    const CGFloat x = left ? self.originX + travel + 20.0 : width - travel - 20.0;
     y = MAX(half + 8.0, MIN(CGRectGetHeight(host.bounds) - half - 8.0, y));
     self.center = CGPointMake(x, y);
     const CGFloat scale = 0.75 + 0.25 * progress;
@@ -373,6 +478,9 @@ static void NFBShowToast(UIWindow* window, NSString* text) {
 
 // Always wins against the gestures it overlaps with.
 @interface NFBBackPanGestureRecognizer : UIPanGestureRecognizer
+// started on the split column's left edge (the divider), going right
+@property (nonatomic, assign) BOOL fromDivider;
+@property (nonatomic, assign) CGFloat dividerX;
 @property (nonatomic, assign) BOOL fromLeft;
 @end
 
@@ -389,6 +497,7 @@ static void NFBShowToast(UIWindow* window, NSString* text) {
 @property (nonatomic, weak) UIWindow* plannedWindow;
 @property (nonatomic, strong) NFBBackArrowView* arrow;
 @property (nonatomic, strong) UIImpactFeedbackGenerator* haptic;
+@property (nonatomic, strong) UIImpactFeedbackGenerator* refreshHaptic;
 @property (nonatomic, strong) NSDate* exitArmedAt;
 @property (nonatomic, assign) BOOL keyboardShown;
 + (instancetype)shared;
@@ -462,7 +571,10 @@ static void NFBShowToast(UIWindow* window, NSString* text) {
 // The edge matters on a tweet's comments: from the right, back goes one comment
 // page at a time and closes the comments after the first one; from the left it
 // closes all the comment pages at once, back to where the tweet was opened.
-- (NFBBackAction)actionForWindow:(UIWindow*)window fromLeft:(BOOL)fromLeft target:(id __strong*)target {
+- (NFBBackAction)actionForWindow:(UIWindow*)window
+                        fromLeft:(BOOL)fromLeft
+                     fromDivider:(BOOL)fromDivider
+                          target:(id __strong*)target {
     *target = nil;
     if (window == nil || !NFBBackEnabled() || NFBPadlockShowing(window)) return NFBBackActionNone;
 
@@ -494,7 +606,20 @@ static void NFBShowToast(UIWindow* window, NSString* text) {
         if (!system) return [self actionForPresented:top fromLeft:fromLeft target:target];
     }
 
-    // 4. previous page
+    // 4. a tweet in the split column
+    id split = NFBOpenSplit(window);
+    if (split != nil) {
+        UINavigationController* detail = NFBSplitDetail(split);
+        if (!fromLeft && !fromDivider && detail.viewControllers.count > 1 && detail.transitionCoordinator == nil &&
+            !detail.topViewController.navigationItem.hidesBackButton) {
+            *target = detail;
+            return NFBBackActionSplitPop;
+        }
+        *target = split;
+        return NFBBackActionCloseSplit;
+    }
+
+    // 5. previous page
     UINavigationController* navigation = nil;
     NFBFindNavigation(root, &navigation, 0);
     if (navigation != nil) {
@@ -520,15 +645,26 @@ static void NFBShowToast(UIWindow* window, NSString* text) {
         return NFBBackActionBackButton;
     }
 
-    // 5. another tab
+    // 6. another tab
     long long selected = NFBSelectedTabIndex(appNavigation);
     if (selected != NSNotFound && selected > 0) {
         *target = appNavigation;
         return NFBBackActionFirstTab;
     }
 
-    // 6. leave the app
-    if ([BHTSettings boolForKey:NFBBackGestureExitKey] && window.isKeyWindow) {
+    // 8. just refreshed: leave the app
+    BOOL exitOn = [BHTSettings boolForKey:NFBBackGestureExitKey] && window.isKeyWindow;
+    if (exitOn && self.exitArmedAt != nil && -self.exitArmedAt.timeIntervalSinceNow < NFBBackExitWindow) {
+        *target = window;
+        return NFBBackActionExitApp;
+    }
+    // 7. Home: to the top of the timeline, and refresh it
+    UIControl* refresh = NFBTimelineRefreshControl(window, NULL);
+    if (refresh != nil) {
+        *target = refresh;
+        return NFBBackActionRefreshHome;
+    }
+    if (exitOn) { // no timeline on screen: the plain swipe-twice exit
         *target = window;
         return NFBBackActionExitApp;
     }
@@ -564,6 +700,31 @@ static void NFBShowToast(UIWindow* window, NSString* text) {
         case NFBBackActionPop:
             [(UINavigationController*)target popViewControllerAnimated:YES];
             break;
+        case NFBBackActionSplitPop:
+            [(UINavigationController*)target popViewControllerAnimated:YES];
+            break;
+        case NFBBackActionCloseSplit: {
+            SEL close = NSSelectorFromString(@"closeDetail:");
+            if ([target respondsToSelector:close]) ((void (*)(id, SEL, id))objc_msgSend)(target, close, nil);
+            break;
+        }
+        case NFBBackActionRefreshHome: {
+            UIControl* control = target;
+            if ([control.superview isKindOfClass:UIScrollView.class]) {
+                NFBRefreshTimeline(control, (UIScrollView*)control.superview);
+            }
+            if (NFBHaptics()) {
+                if (self.refreshHaptic == nil) {
+                    self.refreshHaptic = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleMedium];
+                }
+                [self.refreshHaptic impactOccurred];
+            }
+            if ([BHTSettings boolForKey:NFBBackGestureExitKey] && window.isKeyWindow) {
+                self.exitArmedAt = [NSDate date];
+                NFBShowToast(window, [[BHTBundle sharedBundle] localizedStringForKey:@"ANDROID_BACK_GESTURE_EXIT_TOAST"]);
+            }
+            break;
+        }
         case NFBBackActionPopToPage: {
             UIViewController* page = target;
             [page.navigationController popToViewController:page animated:YES];
@@ -632,10 +793,21 @@ static void NFBShowToast(UIWindow* window, NSString* text) {
     const NSInteger sides = NFBBackSides();
     BOOL left = sides != 2 && point.x <= NFBBackZone(window, YES);
     BOOL right = sides != 1 && point.x >= width - NFBBackZone(window, NO);
-    if (!left && !right) return NO;
+    // the split column's own left edge: swiping right from there closes it
+    BOOL divider = NO;
+    CGFloat dividerX = 0.0;
+    if (!left && !right && sides != 2) {
+        dividerX = NFBSplitDividerX(window);
+        CGFloat zone = NFBBackZone(window, YES);
+        divider = !isnan(dividerX) && point.x >= dividerX - zone * 0.5 && point.x <= dividerX + zone * 1.5;
+    }
+    if (!left && !right && !divider) return NO;
     id target = nil;
-    if ([self actionForWindow:window fromLeft:left target:&target] == NFBBackActionNone) return NO;
-    ((NFBBackPanGestureRecognizer*)recognizer).fromLeft = left;
+    if ([self actionForWindow:window fromLeft:left fromDivider:divider target:&target] == NFBBackActionNone) return NO;
+    NFBBackPanGestureRecognizer* pan = (NFBBackPanGestureRecognizer*)recognizer;
+    pan.fromLeft = left || divider; // the direction: inward from the left is rightward
+    pan.fromDivider = divider;
+    pan.dividerX = divider ? dividerX : 0.0;
     self.plannedWindow = window;
     return YES;
 }
@@ -686,6 +858,7 @@ static void NFBShowToast(UIWindow* window, NSString* text) {
             [self.arrow.layer removeAllAnimations];
             self.arrow.armed = NO;
             [self.arrow pointLeft:pan.fromLeft];
+            self.arrow.originX = pan.fromDivider ? pan.dividerX : 0.0;
             [window addSubview:self.arrow];
             [self.arrow updateWithProgress:inward / NFBBackCommit fromLeft:pan.fromLeft y:y inView:window];
             break;
@@ -694,7 +867,7 @@ static void NFBShowToast(UIWindow* window, NSString* text) {
             BOOL armed = inward >= NFBBackCommit;
             if (armed != self.arrow.armed) {
                 self.arrow.armed = armed;
-                if (armed) [self.haptic impactOccurred];
+                if (armed && NFBHaptics()) [self.haptic impactOccurred];
             }
             [self.arrow updateWithProgress:inward / NFBBackCommit fromLeft:pan.fromLeft y:y inView:window];
             break;
@@ -708,7 +881,11 @@ static void NFBShowToast(UIWindow* window, NSString* text) {
             if (commit) {
                 // the screen may have changed since the finger went down
                 id target = nil;
-                NFBBackAction action = [self actionForWindow:window fromLeft:pan.fromLeft target:&target];
+                BOOL screenLeft = pan.fromLeft && !pan.fromDivider;
+                NFBBackAction action = [self actionForWindow:window
+                                                    fromLeft:screenLeft
+                                                 fromDivider:pan.fromDivider
+                                                      target:&target];
                 [self performAction:action target:target window:window];
             }
             break;
@@ -784,4 +961,28 @@ __attribute__((constructor)) static void NFBInstallBackGesture(void) {
     }
     [center addObserver:coordinator selector:@selector(keyboardShown:) name:UIKeyboardDidShowNotification object:nil];
     [center addObserver:coordinator selector:@selector(keyboardHidden:) name:UIKeyboardWillHideNotification object:nil];
+}
+
+// X's own swipes that open the side drawer: from the screen edge (two of them)
+// and from the middle of the screen. Both edges mean back here, so they stay off
+// while the back gesture is on and the drawer is closed (closing it by swiping
+// still works). Called from BackGestureHooks.x.
+BOOL NFBBackGestureBlocksDashGesture(id splitController, UIGestureRecognizer* gesture) {
+    if (gesture == nil || !NFBBackEnabled()) return NO;
+    SEL isOpen = NSSelectorFromString(@"isDashOpen");
+    if ([splitController respondsToSelector:isOpen] &&
+        ((BOOL (*)(id, SEL))objc_msgSend)(splitController, isOpen)) {
+        return NO;
+    }
+    for (NSString* name in @[@"_dashScreenEdgePanGestureRecognizer", @"_dashScreenSecondaryEdgePanGestureRecognizer",
+                             @"_dashPanContentGestureRecognizer"]) {
+        Ivar ivar = class_getInstanceVariable(object_getClass(splitController), name.UTF8String);
+        if (ivar != NULL && object_getIvar(splitController, ivar) == gesture) return YES;
+    }
+    return NO;
+}
+
+// The split column's ✕: the back gesture closes the column instead.
+BOOL NFBBackGestureReplacesSplitClose(void) {
+    return NFBBackEnabled();
 }

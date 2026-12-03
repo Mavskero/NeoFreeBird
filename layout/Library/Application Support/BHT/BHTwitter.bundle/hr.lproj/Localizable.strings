@@ -23,16 +23,18 @@
 "IPAD_SPLIT_VIEW_TITLE" = "Omogući podijeljeni prikaz na iPadu";
 "IPAD_SPLIT_VIEW_DETAIL" = "Omogućuje korištenje Twittera u podijeljenom prikazu na iPadu i iPhoneu Duo. Tako možeš imati otvoren tweet na jednoj strani, a vremensku crtu na drugoj.";
 "ANDROID_BACK_GESTURE_TITLE" = "Android-style back gesture";
-"ANDROID_BACK_GESTURE_DETAIL" = "Swipe in from the left or right edge of the screen to go back anywhere: hide the keyboard, close the side menu, a sheet or the media viewer, go to the previous page, then back to Home.";
+"ANDROID_BACK_GESTURE_DETAIL" = "Swipe in from the left or right edge to go back anywhere: hide the keyboard, close the side menu, a sheet or the media viewer, go to the previous page, back to Home, then to the top of the timeline with a refresh. X's own swipes that open the side menu are off; tap your profile picture to open it.";
 "ANDROID_BACK_GESTURE_SIDES_TITLE" = "Back gesture edges";
 "ANDROID_BACK_GESTURE_SIDES_BOTH" = "Left and right";
 "ANDROID_BACK_GESTURE_SIDES_LEFT" = "Left only";
 "ANDROID_BACK_GESTURE_SIDES_RIGHT" = "Right only";
 "ANDROID_BACK_GESTURE_WIDTH_TITLE" = "Back gesture edge width";
 "ANDROID_BACK_GESTURE_WIDTH_FORMAT" = "%ld pt";
-"ANDROID_BACK_GESTURE_EXIT_TITLE" = "Swipe back twice to leave";
-"ANDROID_BACK_GESTURE_EXIT_DETAIL" = "On Home with nothing left to go back to, swipe back twice to leave the app. When off, the left edge opens the side menu there as usual.";
+"ANDROID_BACK_GESTURE_EXIT_TITLE" = "Swipe once more to leave";
+"ANDROID_BACK_GESTURE_EXIT_DETAIL" = "After a back swipe has taken Home's timeline to the top and refreshed it, one more back swipe within 3 seconds leaves the app.";
 "ANDROID_BACK_GESTURE_EXIT_TOAST" = "Swipe back again to leave";
+"ANDROID_BACK_GESTURE_HAPTICS_DETAIL" = "A light tap where letting go goes back, and a firmer one when the timeline refreshes.";
+"ANDROID_BACK_GESTURE_HAPTICS_TITLE" = "Back gesture haptics";
 
 /* appearance */
 

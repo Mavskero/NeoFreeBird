@@ -191,6 +191,8 @@
 
 @end
 
+BOOL NFBBackGestureReplacesSplitClose(void); // BackGesture.m
+
 @implementation BHTSplitTweetState
 
 - (UINavigationController*)currentPrimary {
@@ -244,6 +246,8 @@
 }
 
 - (void)installCloseItem {
+    // Mavskero fork: the back gesture closes the column (BackGesture.m), so no ✕.
+    if (NFBBackGestureReplacesSplitClose()) return;
     // Do this after installing the stack, so the conversation's viewDidLoad
     // can finish setting up its own navigation item first.
     self.originalLeftItems = self.conversation.navigationItem.leftBarButtonItems;
