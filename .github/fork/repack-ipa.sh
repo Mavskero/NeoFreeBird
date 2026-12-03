@@ -6,15 +6,24 @@
 # Upstream's NeoFreeBird-sideloaded-X_<version>_<X version>.ipa already holds the
 # decrypted X app with everything cyan injected (FLEX, zxPluginsInject,
 # CallessKit, CydiaSubstrate.framework, the Safari extension). Only the tweak
-# itself and its resource bundle change in the fork, so swap those two and set
-# CFBundleVersion to the fork version (CFBundleShortVersionString stays X's
-# version, so SideStore shows e.g. "12.46.1 (7.4.0-mav.1)").
+# itself and its resource bundle change in the fork, so swap those two and stamp
+# the fork version into the app's Info.plist.
+#
+# SideStore compares only CFBundleShortVersionString when both versions are plain
+# x.y.z, so a new CFBundleVersion alone is never offered as an update. The app's
+# CFBundleShortVersionString becomes <X version>.N (e.g. 12.46.1.4: not semver,
+# so SideStore compares version and build exactly) and CFBundleVersion the fork
+# version: SideStore shows "12.46.1.4 (7.4.0-mav.4)". X reports both keys to its
+# servers, so its real ones are kept under NFBXVersion / NFBXBuildVersion and the
+# tweak puts them back in memory at launch (src/Core/NFBAppVersion.m).
 set -euo pipefail
 
 base=${1:?upstream ipa}
 dylib=${2:?BHTwitter.dylib}
 bundle=${3:?BHTwitter.bundle}
 version=${4:?fork version}
+[[ $version =~ -mav\.([0-9]+)$ ]] || { echo "fork version $version is not <upstream>-mav.N" >&2; exit 1; }
+fork_number=${BASH_REMATCH[1]}
 out=${5:?output ipa}
 
 base=$(cd "$(dirname "$base")" && pwd)/$(basename "$base")
@@ -65,8 +74,15 @@ rm -rf "$work/$app/BHTwitter.bundle"
 cp -R "$bundle" "$work/$app/BHTwitter.bundle"
 find "$work/$app/BHTwitter.bundle" -name .DS_Store -delete
 
-unzip -q -p "$base" "$app/Info.plist" > "$work/$app/Info.plist"
-plutil -replace CFBundleVersion -string "$version" "$work/$app/Info.plist"
+plist="$work/$app/Info.plist"
+unzip -q -p "$base" "$app/Info.plist" > "$plist"
+x_version=$(plutil -extract NFBXVersion raw "$plist" 2>/dev/null || plutil -extract CFBundleShortVersionString raw "$plist")
+x_build=$(plutil -extract NFBXBuildVersion raw "$plist" 2>/dev/null || plutil -extract CFBundleVersion raw "$plist")
+display_version="$x_version.$fork_number"
+plutil -replace NFBXVersion -string "$x_version" "$plist"
+plutil -replace NFBXBuildVersion -string "$x_build" "$plist"
+plutil -replace CFBundleShortVersionString -string "$display_version" "$plist"
+plutil -replace CFBundleVersion -string "$version" "$plist"
 
 cp "$base" "$out"
 zip -q -d "$out" "$app/BHTwitter.bundle/*"
@@ -83,10 +99,13 @@ fi
 unzip -q -p "$out" "$app/Info.plist" > "$work/check.plist"
 got=$(plutil -extract CFBundleVersion raw "$work/check.plist")
 [[ $got == "$version" ]] || { echo "CFBundleVersion is $got, expected $version" >&2; exit 1; }
+got_short=$(plutil -extract CFBundleShortVersionString raw "$work/check.plist")
+[[ $got_short == "$display_version" ]] || { echo "CFBundleShortVersionString is $got_short, expected $display_version" >&2; exit 1; }
+[[ $(plutil -extract NFBXVersion raw "$work/check.plist") == "$x_version" ]] || { echo "NFBXVersion missing" >&2; exit 1; }
 cmp -s <(unzip -p "$out" "$app/Frameworks/BHTwitter.dylib") "$target" \
   || { echo "BHTwitter.dylib in $out is not the new build" >&2; exit 1; }
 unzip -Z1 "$out" > "$work/out-listing"
 if grep -q "^$app/Extensions/" "$work/out-listing"; then
   echo "$out still has $app/Extensions/" >&2; exit 1
 fi
-echo "$out: $(plutil -extract CFBundleShortVersionString raw "$work/check.plist") ($got)"
+echo "$out: $got_short ($got), X $x_version ($x_build)"

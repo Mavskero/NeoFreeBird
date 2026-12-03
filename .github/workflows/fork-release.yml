@@ -98,6 +98,7 @@ jobs:
             "main/layout/Library/Application Support/BHT/BHTwitter.bundle" "$VERSION" "$output"
           echo "ipa=$output" >> "$GITHUB_OUTPUT"
           echo "x=$x_version" >> "$GITHUB_OUTPUT"
+          echo "display=$x_version.${VERSION##*-mav.}" >> "$GITHUB_OUTPUT"
 
       - name: Release
         working-directory: main
@@ -105,13 +106,14 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           IPA: ${{ github.workspace }}/${{ steps.repack.outputs.ipa }}
           X_VERSION: ${{ steps.repack.outputs.x }}
+          DISPLAY_VERSION: ${{ steps.repack.outputs.display }}
         run: |
           previous="$(git tag --list 'v*-mav.*' --sort=-v:refname | head -1)"
           range="${previous:+$previous..}HEAD"
           {
             echo "NeoFreeBird fork $VERSION · X $X_VERSION"
             echo
-            echo "基于上游 NeoFreeBird/app v$BASE 的 NeoFreeBird-sideloaded-X，SideStore 显示为 $X_VERSION ($VERSION)。"
+            echo "基于上游 NeoFreeBird/app v$BASE 的 NeoFreeBird-sideloaded-X，SideStore 显示为 $DISPLAY_VERSION ($VERSION)，X 运行时仍上报 $X_VERSION。"
             echo
             echo "**Changes**"
             git log --no-merges --pretty='- %s' "$range" --author='Mavskero' -- . ':!control' | head -40
