@@ -17,7 +17,10 @@
 //    3. something shown on top (an alert, menu, sheet, media viewer, the
 //       composer): cancel it, go back inside it, or close it the way its own
 //       Close/Cancel button would (so "discard this post?" still asks)
-//    4. go back to the previous page
+//    4. go back to the previous page. On a tweet's comments the edge matters:
+//       from the right, one comment page at a time (the last one closes the
+//       comments); from the left, all the comment pages at once, back to the
+//       page the tweet was opened from
 //    5. on another tab: go to the first tab (Home)
 //    6. at the very start, if turned on: swipe again within 2 seconds to leave
 //
@@ -53,6 +56,7 @@ typedef NS_ENUM(NSInteger, NFBBackAction) {
     NFBBackActionDismissPresented,
     NFBBackActionAttemptDismiss,
     NFBBackActionPop,
+    NFBBackActionPopToPage,
     NFBBackActionBackButton,
     NFBBackActionFirstTab,
     NFBBackActionExitApp,
@@ -106,6 +110,43 @@ static UIViewController* NFBFindController(UIViewController* root, Class cls, NS
         if (found != nil) return found;
     }
     return nil;
+}
+
+// A tweet's comments page (the page a tweet opens to, and every reply opened from it).
+static BOOL NFBIsConversationPage(UIViewController* page) {
+    static NSArray<Class>* classes;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        NSMutableArray<Class>* found = [NSMutableArray array];
+        for (NSString* name in @[@"T1ConversationContainerViewController",
+                                 @"T1TwitterSwift.ConversationContainerViewController"]) {
+            Class cls = NSClassFromString(name);
+            if (cls != Nil) [found addObject:cls];
+        }
+        classes = found;
+    });
+    // the page itself, or a wrapper right around it
+    NSArray<UIViewController*>* level = page != nil ? @[page] : @[];
+    for (NSUInteger depth = 0; depth < 3 && level.count != 0; depth++) {
+        NSMutableArray<UIViewController*>* next = [NSMutableArray array];
+        for (UIViewController* controller in level) {
+            for (Class cls in classes) {
+                if ([controller isKindOfClass:cls]) return YES;
+            }
+            [next addObjectsFromArray:controller.childViewControllers];
+        }
+        level = next;
+    }
+    return NO;
+}
+
+// Where the run of comment pages on top of the stack starts, or NSNotFound when
+// the top page isn't a comments page.
+static NSUInteger NFBConversationRunStart(UINavigationController* navigation) {
+    NSArray<UIViewController*>* pages = navigation.viewControllers;
+    NSUInteger start = pages.count;
+    while (start > 0 && NFBIsConversationPage(pages[start - 1])) start--;
+    return start == pages.count ? NSNotFound : start;
 }
 
 static UIControl* NFBFindControl(UIView* root, BOOL (^match)(UIControl* control), NSUInteger depth) {
@@ -365,7 +406,7 @@ static void NFBShowToast(UIWindow* window, NSString* text) {
 #pragma mark Back stack
 
 // What closes a page shown on top, given the page.
-- (NFBBackAction)actionForPresented:(UIViewController*)top target:(id __strong*)target {
+- (NFBBackAction)actionForPresented:(UIViewController*)top fromLeft:(BOOL)fromLeft target:(id __strong*)target {
     if ([top isKindOfClass:UIAlertController.class]) {
         if (NFBCancelAction((UIAlertController*)top) == nil) return NFBBackActionNone; // has to be answered
         *target = top;
@@ -374,13 +415,23 @@ static void NFBShowToast(UIWindow* window, NSString* text) {
 
     UINavigationController* navigation = nil;
     NFBFindNavigation(top, &navigation, 0);
+    BOOL closeComments = NO; // left edge with nothing but comment pages in this sheet
     if (navigation != nil && !navigation.topViewController.navigationItem.hidesBackButton) {
-        *target = navigation;
-        return NFBBackActionPopPresented;
+        NSUInteger start = fromLeft ? NFBConversationRunStart(navigation) : NSNotFound;
+        if (start == NSNotFound || start + 1 == navigation.viewControllers.count) {
+            *target = navigation;
+            return NFBBackActionPopPresented;
+        }
+        if (start > 0) {
+            *target = navigation.viewControllers[start - 1];
+            return NFBBackActionPopToPage;
+        }
+        closeComments = YES;
     }
 
     // Its own Close/Cancel: the composer asks to save or discard a draft there.
-    UIViewController* page = navigation.topViewController ?: top;
+    UIViewController* page = closeComments ? navigation.viewControllers.firstObject
+                                           : (navigation.topViewController ?: top);
     UIBarButtonItem* item = NFBLeadingBarItem(page);
     if (item == nil && page != top) item = NFBLeadingBarItem(top);
     if (item != nil) {
@@ -407,7 +458,11 @@ static void NFBShowToast(UIWindow* window, NSString* text) {
 }
 
 // Works out what back would do now. target receives what to act on.
-- (NFBBackAction)actionForWindow:(UIWindow*)window target:(id __strong*)target {
+//
+// The edge matters on a tweet's comments: from the right, back goes one comment
+// page at a time and closes the comments after the first one; from the left it
+// closes all the comment pages at once, back to where the tweet was opened.
+- (NFBBackAction)actionForWindow:(UIWindow*)window fromLeft:(BOOL)fromLeft target:(id __strong*)target {
     *target = nil;
     if (window == nil || !NFBBackEnabled() || NFBPadlockShowing(window)) return NFBBackActionNone;
 
@@ -436,7 +491,7 @@ static void NFBShowToast(UIWindow* window, NSString* text) {
         NSString* name = NSStringFromClass(top.class);
         BOOL system = [name containsString:@"Keyboard"] || [name containsString:@"PictureInPicture"] ||
                       [name hasPrefix:@"_UI"];
-        if (!system) return [self actionForPresented:top target:target];
+        if (!system) return [self actionForPresented:top fromLeft:fromLeft target:target];
     }
 
     // 4. previous page
@@ -445,6 +500,11 @@ static void NFBShowToast(UIWindow* window, NSString* text) {
     if (navigation != nil) {
         UIViewController* page = navigation.topViewController;
         if (!page.navigationItem.hidesBackButton) {
+            NSUInteger start = fromLeft ? NFBConversationRunStart(navigation) : NSNotFound;
+            if (start != NSNotFound && start + 1 < navigation.viewControllers.count) {
+                *target = navigation.viewControllers[start > 0 ? start - 1 : 0];
+                return NFBBackActionPopToPage;
+            }
             *target = navigation;
             return NFBBackActionPop;
         }
@@ -504,6 +564,11 @@ static void NFBShowToast(UIWindow* window, NSString* text) {
         case NFBBackActionPop:
             [(UINavigationController*)target popViewControllerAnimated:YES];
             break;
+        case NFBBackActionPopToPage: {
+            UIViewController* page = target;
+            [page.navigationController popToViewController:page animated:YES];
+            break;
+        }
         case NFBBackActionBarButton:
             NFBTriggerBarItem(target);
             break;
@@ -569,7 +634,7 @@ static void NFBShowToast(UIWindow* window, NSString* text) {
     BOOL right = sides != 1 && point.x >= width - NFBBackZone(window, NO);
     if (!left && !right) return NO;
     id target = nil;
-    if ([self actionForWindow:window target:&target] == NFBBackActionNone) return NO;
+    if ([self actionForWindow:window fromLeft:left target:&target] == NFBBackActionNone) return NO;
     ((NFBBackPanGestureRecognizer*)recognizer).fromLeft = left;
     self.plannedWindow = window;
     return YES;
@@ -643,7 +708,7 @@ static void NFBShowToast(UIWindow* window, NSString* text) {
             if (commit) {
                 // the screen may have changed since the finger went down
                 id target = nil;
-                NFBBackAction action = [self actionForWindow:window target:&target];
+                NFBBackAction action = [self actionForWindow:window fromLeft:pan.fromLeft target:&target];
                 [self performAction:action target:target window:window];
             }
             break;
