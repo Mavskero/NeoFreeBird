@@ -7,9 +7,11 @@
 #import "Core/BHTBundle.h"
 #import "Core/BHTSettings.h"
 #import "Settings/ModernSettingsCells.h"
+#import "Hooks/BackGesture/BackGestureWidth.h"
+#import <objc/runtime.h>
 
 static NSString* const kBackGestureSidesKey = @"android_back_gesture_sides";
-static NSString* const kBackGestureWidthKey = @"android_back_gesture_width";
+static const void* kSliderEntryKey = &kSliderEntryKey;
 
 @implementation GeneralSettingsViewController
 
@@ -37,14 +39,100 @@ static NSString* const kBackGestureWidthKey = @"android_back_gesture_width";
     return [NSString stringWithFormat:[self localized:@"ANDROID_BACK_GESTURE_WIDTH_FORMAT"], (long)width];
 }
 
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    [self.tableView registerClass:[ModernSettingsSliderCell class] forCellReuseIdentifier:@"SliderCell"];
+}
+
+- (void)viewWillDisappear:(BOOL)animated {
+    [super viewWillDisappear:animated];
+    NFBEdgeWidthPreviewHide(0);
+}
+
+#pragma mark - Back gesture widths
+
+- (UITableViewCell*)sliderCellForEntry:(NSDictionary*)entry atIndexPath:(NSIndexPath*)indexPath {
+    ModernSettingsSliderCell* cell = [self.tableView dequeueReusableCellWithIdentifier:@"SliderCell"
+                                                                          forIndexPath:indexPath];
+    if ([entry[@"trigger"] boolValue]) {
+        NSInteger distance = lround(NFBBackGestureTriggerDistance());
+        cell.slider.minimumValue = NFBBackGestureTriggerMinimum;
+        cell.slider.maximumValue = NFBBackGestureTriggerMaximum;
+        cell.slider.value = distance;
+        [cell configureWithTitle:[self localized:entry[@"titleKey"]] value:[self labelForWidth:distance]];
+        [cell.slider addTarget:self action:@selector(triggerSliderChanged:) forControlEvents:UIControlEventValueChanged];
+        return cell;
+    }
+    BOOL inner = [entry[@"edgeInner"] boolValue];
+    BOOL left = [entry[@"edgeLeft"] boolValue];
+    NSInteger width = NFBBackGestureWidth(inner, left);
+    cell.slider.minimumValue = NFBBackGestureWidthMinimum;
+    cell.slider.maximumValue = NFBBackGestureWidthMaximum;
+    cell.slider.value = width;
+    [cell configureWithTitle:[self localized:entry[@"titleKey"]] value:[self labelForWidth:width]];
+    objc_setAssociatedObject(cell.slider, kSliderEntryKey, entry, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    [cell.slider addTarget:self action:@selector(widthSliderChanged:) forControlEvents:UIControlEventValueChanged];
+    [cell.slider addTarget:self action:@selector(widthSliderChanged:) forControlEvents:UIControlEventTouchDown];
+    [cell.slider addTarget:self
+                    action:@selector(widthSliderEnded:)
+          forControlEvents:UIControlEventTouchUpInside | UIControlEventTouchUpOutside | UIControlEventTouchCancel];
+    return cell;
+}
+
+- (NSString*)previewTextForEntry:(NSDictionary*)entry width:(NSInteger)width {
+    NSString* text = [NSString stringWithFormat:@"%@ %@", [self localized:entry[@"titleKey"]], [self labelForWidth:width]];
+    BOOL now = NFBOnInnerScreenNow();
+    if (now != [entry[@"edgeInner"] boolValue]) {
+        NSString* note = [self localized:now ? @"ANDROID_BACK_GESTURE_WIDTH_NOW_INNER" : @"ANDROID_BACK_GESTURE_WIDTH_NOW_OUTER"];
+        text = [text stringByAppendingFormat:@" · %@", note];
+    }
+    return text;
+}
+
+- (void)widthSliderChanged:(UISlider*)slider {
+    NSDictionary* entry = objc_getAssociatedObject(slider, kSliderEntryKey);
+    if (entry == nil) return;
+    NSInteger width = lroundf(slider.value);
+    BOOL inner = [entry[@"edgeInner"] boolValue];
+    BOOL left = [entry[@"edgeLeft"] boolValue];
+    [[NSUserDefaults standardUserDefaults] setInteger:width forKey:NFBBackGestureWidthKey(inner, left)];
+    ModernSettingsSliderCell* cell = (ModernSettingsSliderCell*)slider.superview.superview;
+    if ([cell isKindOfClass:ModernSettingsSliderCell.class]) {
+        [cell configureWithTitle:[self localized:entry[@"titleKey"]] value:[self labelForWidth:width]];
+    }
+    NFBEdgeWidthPreviewShow(left, width, [self previewTextForEntry:entry width:width]);
+    // VoiceOver steps: show the band for a moment.
+    if (!slider.isTracking) NFBEdgeWidthPreviewHide(1.0);
+}
+
+- (void)triggerSliderChanged:(UISlider*)slider {
+    NSInteger distance = lroundf(slider.value);
+    [[NSUserDefaults standardUserDefaults] setInteger:distance forKey:NFBBackGestureTriggerKey];
+    ModernSettingsSliderCell* cell = (ModernSettingsSliderCell*)slider.superview.superview;
+    if ([cell isKindOfClass:ModernSettingsSliderCell.class]) {
+        [cell configureWithTitle:[self localized:@"ANDROID_BACK_GESTURE_TRIGGER_TITLE"]
+                           value:[self labelForWidth:distance]];
+    }
+}
+
+- (void)widthSliderEnded:(__unused UISlider*)slider {
+    NFBEdgeWidthPreviewHide(0.6);
+}
+
+- (void)resetBackGestureWidths:(__unused NSDictionary*)sender {
+    NFBBackGestureResetWidths();
+    [self.tableView reloadData];
+}
+
 - (UITableViewCell*)tableView:(UITableView*)tableView cellForRowAtIndexPath:(NSIndexPath*)indexPath {
     NSDictionary* entry = self.visibleToggles[indexPath.row];
+    if ([entry[@"type"] isEqualToString:@"slider"]) {
+        return [self sliderCellForEntry:entry atIndexPath:indexPath];
+    }
     NSString* key = entry[@"key"];
     NSString* subtitle = nil;
     if ([key isEqualToString:kBackGestureSidesKey]) {
         subtitle = [self labelForSides:[BHTSettings integerForKey:kBackGestureSidesKey]];
-    } else if ([key isEqualToString:kBackGestureWidthKey]) {
-        subtitle = [self labelForWidth:[BHTSettings integerForKey:kBackGestureWidthKey]];
     }
     if (subtitle == nil) {
         return [super tableView:tableView cellForRowAtIndexPath:indexPath];
@@ -99,14 +187,6 @@ static NSString* const kBackGestureWidthKey = @"android_back_gesture_width";
                            values:@[@0, @1, @2]
                             label:^NSString*(NSInteger value) { return [self labelForSides:value]; }
                            forKey:kBackGestureSidesKey
-                           sender:sender];
-}
-
-- (void)showBackGestureWidthPicker:(NSDictionary*)sender {
-    [self showChoicesWithTitleKey:@"ANDROID_BACK_GESTURE_WIDTH_TITLE"
-                           values:@[@16, @24, @32, @48]
-                            label:^NSString*(NSInteger value) { return [self labelForWidth:value]; }
-                           forKey:kBackGestureWidthKey
                            sender:sender];
 }
 

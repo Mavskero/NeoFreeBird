@@ -39,3 +39,11 @@
 - (void)configureWithTitle:(NSString*)title subtitle:(NSString*)subtitle;
 - (void)addTarget:(id)target action:(SEL)action forControlEvents:(UIControlEvents)events;
 @end
+
+// A titled slider with its value on the trailing side (back gesture widths).
+@interface ModernSettingsSliderCell : UITableViewCell
+@property (nonatomic, strong) UILabel* titleLabel;
+@property (nonatomic, strong) UILabel* valueLabel;
+@property (nonatomic, strong) UISlider* slider;
+- (void)configureWithTitle:(NSString*)title value:(NSString*)value;
+@end

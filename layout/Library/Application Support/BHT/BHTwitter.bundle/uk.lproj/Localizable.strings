@@ -293,6 +293,14 @@
 "ANDROID_BACK_GESTURE_SIDES_RIGHT" = "Right only";
 "ANDROID_BACK_GESTURE_WIDTH_TITLE" = "Back gesture edge width";
 "ANDROID_BACK_GESTURE_WIDTH_FORMAT" = "%ld pt";
+"ANDROID_BACK_GESTURE_TRIGGER_TITLE" = "Back gesture trigger distance";
+"ANDROID_BACK_GESTURE_WIDTH_OUTER_LEFT_TITLE" = "Outer screen, left edge width";
+"ANDROID_BACK_GESTURE_WIDTH_OUTER_RIGHT_TITLE" = "Outer screen, right edge width";
+"ANDROID_BACK_GESTURE_WIDTH_INNER_LEFT_TITLE" = "Inner screen, left edge width";
+"ANDROID_BACK_GESTURE_WIDTH_INNER_RIGHT_TITLE" = "Inner screen, right edge width";
+"ANDROID_BACK_GESTURE_WIDTH_RESET_TITLE" = "Reset back gesture widths and distance";
+"ANDROID_BACK_GESTURE_WIDTH_NOW_INNER" = "Now on the inner screen";
+"ANDROID_BACK_GESTURE_WIDTH_NOW_OUTER" = "Now on the outer screen";
 "ANDROID_BACK_GESTURE_EXIT_TITLE" = "Swipe once more to leave";
 "ANDROID_BACK_GESTURE_EXIT_DETAIL" = "After a back swipe has taken Home's timeline to the top and refreshed it, one more back swipe within 3 seconds leaves the app.";
 "ANDROID_BACK_GESTURE_EXIT_TOAST" = "Swipe back again to leave";

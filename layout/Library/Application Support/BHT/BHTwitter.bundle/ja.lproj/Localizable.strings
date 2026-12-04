@@ -30,6 +30,14 @@
 "ANDROID_BACK_GESTURE_SIDES_RIGHT" = "右のみ";
 "ANDROID_BACK_GESTURE_WIDTH_TITLE" = "ジェスチャの端の幅";
 "ANDROID_BACK_GESTURE_WIDTH_FORMAT" = "%ld pt";
+"ANDROID_BACK_GESTURE_TRIGGER_TITLE" = "Back gesture trigger distance";
+"ANDROID_BACK_GESTURE_WIDTH_OUTER_LEFT_TITLE" = "Outer screen, left edge width";
+"ANDROID_BACK_GESTURE_WIDTH_OUTER_RIGHT_TITLE" = "Outer screen, right edge width";
+"ANDROID_BACK_GESTURE_WIDTH_INNER_LEFT_TITLE" = "Inner screen, left edge width";
+"ANDROID_BACK_GESTURE_WIDTH_INNER_RIGHT_TITLE" = "Inner screen, right edge width";
+"ANDROID_BACK_GESTURE_WIDTH_RESET_TITLE" = "Reset back gesture widths and distance";
+"ANDROID_BACK_GESTURE_WIDTH_NOW_INNER" = "Now on the inner screen";
+"ANDROID_BACK_GESTURE_WIDTH_NOW_OUTER" = "Now on the outer screen";
 "ANDROID_BACK_GESTURE_EXIT_TITLE" = "更新後にもう一度スワイプで終了";
 "ANDROID_BACK_GESTURE_EXIT_DETAIL" = "戻るジェスチャーでホームのタイムラインを先頭に戻して更新した後、3 秒以内にもう一度スワイプするとアプリを終了します。";
 "ANDROID_BACK_GESTURE_EXIT_TOAST" = "もう一度スワイプで終了";

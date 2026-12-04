@@ -40,15 +40,14 @@
 #import <objc/runtime.h>
 #import "Core/BHTBundle.h"
 #import "Core/BHTSettings.h"
+#import "Hooks/BackGesture/BackGestureWidth.h"
 #import "Padlock/AuthViewController.h"
 
 static NSString* const NFBBackGestureKey = @"android_back_gesture";
 static NSString* const NFBBackGestureSidesKey = @"android_back_gesture_sides";
-static NSString* const NFBBackGestureWidthKey = @"android_back_gesture_width";
 static NSString* const NFBBackGestureExitKey = @"android_back_gesture_exit";
 static NSString* const NFBBackGestureHapticsKey = @"android_back_gesture_haptics";
 
-static const CGFloat NFBBackCommit = 64.0;   // drag needed to go back
 static const CGFloat NFBBackFling = 900.0;   // or a quick flick...
 static const CGFloat NFBBackFlingMin = 24.0; // ...of at least this much
 // as long as the "swipe again to leave" notice stays on screen
@@ -83,9 +82,9 @@ static NSInteger NFBBackSides(void) {
     return [BHTSettings integerForKey:NFBBackGestureSidesKey];
 }
 
+// Each edge of each screen has its own width (BackGestureWidth.m).
 static CGFloat NFBBackZone(UIWindow* window, BOOL left) {
-    NSInteger width = [BHTSettings integerForKey:NFBBackGestureWidthKey];
-    if (width <= 0) width = 24;
+    NSInteger width = NFBBackGestureWidth(NFBWindowOnInnerScreen(window), left);
     // In landscape the notch side has a wide inset; start the strip where the
     // content starts so the edge stays easy to reach.
     CGFloat inset = left ? window.safeAreaInsets.left : window.safeAreaInsets.right;
@@ -965,6 +964,8 @@ static const void* NFBSwipeTapGuardKey = &NFBSwipeTapGuardKey;
     UIWindow* window = (UIWindow*)pan.view;
     CGPoint translation = [pan translationInView:window];
     CGFloat inward = pan.fromLeft ? translation.x : -translation.x;
+    // Set in the back gesture settings (default 48 pt, 0.75 of the old 64 pt).
+    const CGFloat commitDistance = NFBBackGestureTriggerDistance();
     CGFloat y = [pan locationInView:window].y;
     switch (pan.state) {
         case UIGestureRecognizerStateBegan: {
@@ -978,23 +979,23 @@ static const void* NFBSwipeTapGuardKey = &NFBSwipeTapGuardKey;
             [self.arrow pointLeft:pan.fromLeft];
             self.arrow.originX = pan.fromDivider ? pan.dividerX : 0.0;
             [window addSubview:self.arrow];
-            [self.arrow updateWithProgress:inward / NFBBackCommit fromLeft:pan.fromLeft y:y inView:window];
+            [self.arrow updateWithProgress:inward / commitDistance fromLeft:pan.fromLeft y:y inView:window];
             break;
         }
         case UIGestureRecognizerStateChanged: {
-            BOOL armed = inward >= NFBBackCommit;
+            BOOL armed = inward >= commitDistance;
             if (armed != self.arrow.armed) {
                 self.arrow.armed = armed;
                 if (armed && NFBHaptics()) [self.haptic impactOccurred];
             }
-            [self.arrow updateWithProgress:inward / NFBBackCommit fromLeft:pan.fromLeft y:y inView:window];
+            [self.arrow updateWithProgress:inward / commitDistance fromLeft:pan.fromLeft y:y inView:window];
             break;
         }
         case UIGestureRecognizerStateEnded: {
             CGFloat velocity = [pan velocityInView:window].x * (pan.fromLeft ? 1.0 : -1.0);
-            BOOL commit = inward >= NFBBackCommit || (velocity >= NFBBackFling && inward >= NFBBackFlingMin);
+            BOOL commit = inward >= commitDistance || (velocity >= NFBBackFling && inward >= MIN(NFBBackFlingMin, commitDistance));
             // drifted back toward the edge after arming: cancelled, like Android
-            if (velocity < -300.0 && inward < NFBBackCommit * 1.5) commit = NO;
+            if (velocity < -300.0 && inward < commitDistance * 1.5) commit = NO;
             [self hideArrowCommitted:commit fromLeft:pan.fromLeft];
             if (commit) {
                 // the screen may have changed since the finger went down

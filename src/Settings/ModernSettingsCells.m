@@ -419,3 +419,67 @@ static const CGFloat ListRowSpacing = 8;
 }
 
 @end
+
+@implementation ModernSettingsSliderCell
+
+- (instancetype)initWithStyle:(UITableViewCellStyle)style
+              reuseIdentifier:(NSString*)reuseIdentifier {
+    self = [super initWithStyle:style reuseIdentifier:reuseIdentifier];
+    if (self) {
+        id fontGroup = [BHTManager sharedFontGroup];
+        self.titleLabel = [[UILabel alloc] init];
+        self.titleLabel.translatesAutoresizingMaskIntoConstraints = NO;
+        self.titleLabel.font = [fontGroup performSelector:@selector(bodyBoldFont)];
+        self.titleLabel.textColor = [UIColor labelColor];
+        self.titleLabel.numberOfLines = 2;
+        [self.contentView addSubview:self.titleLabel];
+
+        self.valueLabel = [[UILabel alloc] init];
+        self.valueLabel.translatesAutoresizingMaskIntoConstraints = NO;
+        self.valueLabel.font = [UIFont monospacedDigitSystemFontOfSize:15.0 weight:UIFontWeightRegular];
+        self.valueLabel.textColor = [[UIColor labelColor] colorWithAlphaComponent:0.6];
+        self.valueLabel.textAlignment = NSTextAlignmentRight;
+        [self.valueLabel setContentCompressionResistancePriority:UILayoutPriorityRequired
+                                                         forAxis:UILayoutConstraintAxisHorizontal];
+        [self.contentView addSubview:self.valueLabel];
+
+        self.slider = [[UISlider alloc] init];
+        self.slider.translatesAutoresizingMaskIntoConstraints = NO;
+        [self.contentView addSubview:self.slider];
+
+        [NSLayoutConstraint activateConstraints:@[
+            [self.titleLabel.leadingAnchor constraintEqualToAnchor:self.contentView.leadingAnchor constant:20],
+            [self.titleLabel.topAnchor constraintEqualToAnchor:self.contentView.topAnchor constant:14],
+            [self.valueLabel.leadingAnchor constraintGreaterThanOrEqualToAnchor:self.titleLabel.trailingAnchor
+                                                                       constant:12],
+            [self.valueLabel.trailingAnchor constraintEqualToAnchor:self.contentView.trailingAnchor constant:-20],
+            [self.valueLabel.firstBaselineAnchor constraintEqualToAnchor:self.titleLabel.firstBaselineAnchor],
+            [self.slider.leadingAnchor constraintEqualToAnchor:self.contentView.leadingAnchor constant:20],
+            [self.slider.trailingAnchor constraintEqualToAnchor:self.contentView.trailingAnchor constant:-20],
+            [self.slider.topAnchor constraintEqualToAnchor:self.titleLabel.bottomAnchor constant:8],
+            [self.slider.bottomAnchor constraintEqualToAnchor:self.contentView.bottomAnchor constant:-12]
+        ]];
+        self.backgroundColor = [Palette currentBackgroundColor];
+        self.selectionStyle = UITableViewCellSelectionStyleNone;
+    }
+    return self;
+}
+
+- (void)prepareForReuse {
+    [super prepareForReuse];
+    [self.slider removeTarget:nil action:NULL forControlEvents:UIControlEventAllEvents];
+}
+
+- (void)configureWithTitle:(NSString*)title value:(NSString*)value {
+    self.titleLabel.text = title;
+    self.valueLabel.text = value;
+    self.slider.accessibilityLabel = title;
+    self.slider.accessibilityValue = value;
+}
+
+- (void)traitCollectionDidChange:(UITraitCollection*)previousTraitCollection {
+    [super traitCollectionDidChange:previousTraitCollection];
+    self.backgroundColor = [Palette currentBackgroundColor];
+}
+
+@end

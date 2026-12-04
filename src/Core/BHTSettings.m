@@ -45,13 +45,60 @@ static NSDictionary<NSString*, NSDictionary*>* BHTSettingsPages(void) {
                         @"titleKey": @"ANDROID_BACK_GESTURE_SIDES_TITLE",
                         @"action": @"showBackGestureSidesPicker:"
                     },
+                    // Strip width per edge and screen (BackGestureWidth.m); the
+                    // defaults follow the old single width, 24 pt; the
+                    // inner screen's left edge is 40% wider (a case's rim).
+                    @{
+                        @"type": @"slider",
+                        @"parentKey": @"android_back_gesture",
+                        @"key": @"android_back_gesture_width_outer_left",
+                        @"default": @24,
+                        @"titleKey": @"ANDROID_BACK_GESTURE_WIDTH_OUTER_LEFT_TITLE",
+                        @"edgeInner": @NO,
+                        @"edgeLeft": @YES
+                    },
+                    @{
+                        @"type": @"slider",
+                        @"parentKey": @"android_back_gesture",
+                        @"key": @"android_back_gesture_width_outer_right",
+                        @"default": @24,
+                        @"titleKey": @"ANDROID_BACK_GESTURE_WIDTH_OUTER_RIGHT_TITLE",
+                        @"edgeInner": @NO,
+                        @"edgeLeft": @NO
+                    },
+                    @{
+                        @"type": @"slider",
+                        @"parentKey": @"android_back_gesture",
+                        @"key": @"android_back_gesture_width_inner_left",
+                        @"default": @34,
+                        @"titleKey": @"ANDROID_BACK_GESTURE_WIDTH_INNER_LEFT_TITLE",
+                        @"edgeInner": @YES,
+                        @"edgeLeft": @YES
+                    },
+                    @{
+                        @"type": @"slider",
+                        @"parentKey": @"android_back_gesture",
+                        @"key": @"android_back_gesture_width_inner_right",
+                        @"default": @24,
+                        @"titleKey": @"ANDROID_BACK_GESTURE_WIDTH_INNER_RIGHT_TITLE",
+                        @"edgeInner": @YES,
+                        @"edgeLeft": @NO
+                    },
+                    // How far to swipe in before letting go goes back (0.75 of the old 64 pt).
+                    @{
+                        @"type": @"slider",
+                        @"parentKey": @"android_back_gesture",
+                        @"key": @"android_back_gesture_trigger",
+                        @"default": @48,
+                        @"titleKey": @"ANDROID_BACK_GESTURE_TRIGGER_TITLE",
+                        @"trigger": @YES
+                    },
                     @{
                         @"type": @"compactButton",
                         @"parentKey": @"android_back_gesture",
-                        @"key": @"android_back_gesture_width",
-                        @"default": @24,
-                        @"titleKey": @"ANDROID_BACK_GESTURE_WIDTH_TITLE",
-                        @"action": @"showBackGestureWidthPicker:"
+                        @"key": @"android_back_gesture_width_reset",
+                        @"titleKey": @"ANDROID_BACK_GESTURE_WIDTH_RESET_TITLE",
+                        @"action": @"resetBackGestureWidths:"
                     },
                     @{@"key": @"android_back_gesture_exit",
                       @"parentKey": @"android_back_gesture",
