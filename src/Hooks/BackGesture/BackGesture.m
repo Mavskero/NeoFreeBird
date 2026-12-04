@@ -34,6 +34,7 @@
 //  firmer one the refresh (both can be turned off).
 //
 
+#import <UIKit/UIGestureRecognizerSubclass.h>
 #import <UIKit/UIKit.h>
 #import <objc/message.h>
 #import <objc/runtime.h>
@@ -191,7 +192,8 @@ static UIControl* NFBTimelineRefreshControl(UIWindow* window, UIScrollView* __st
             }
             return;
         }
-        for (UIView* subview in view.subviews) weakWalk(subview, depth + 1);
+        for (UIView* subview in view.subviews)
+            weakWalk(subview, depth + 1);
     };
     walk(window, 0);
     if (list != NULL) *list = bestList;
@@ -248,7 +250,8 @@ static BOOL NFBIsConversationPage(UIViewController* page) {
 static NSUInteger NFBConversationRunStart(UINavigationController* navigation) {
     NSArray<UIViewController*>* pages = navigation.viewControllers;
     NSUInteger start = pages.count;
-    while (start > 0 && NFBIsConversationPage(pages[start - 1])) start--;
+    while (start > 0 && NFBIsConversationPage(pages[start - 1]))
+        start--;
     return start == pages.count ? NSNotFound : start;
 }
 
@@ -491,6 +494,121 @@ static void NFBShowToast(UIWindow* window, NSString* text) {
 - (BOOL)canBePreventedByGestureRecognizer:(__unused UIGestureRecognizer*)preventing {
     return NO;
 }
+@end
+
+#pragma mark - A swipe never becomes a tap
+
+// A touch that moved like a swipe never ends as a tap: a back swipe that
+// started outside the edge strip, or any other drag that nothing scrolled,
+// must not open the post, profile or button the finger started on.
+//
+// Once one finger has moved past 14pt the touch is withdrawn from the views
+// (buttons, cells, links), and a scroll view's held-back "down" is
+// dropped: a sideways swipe in a vertical feed never scrolls, so on lift the
+// held "down" and "up" would otherwise reach the cell together, as a tap.
+// Gesture recognizers keep their touches, so scrolling, the timeline pager,
+// media viewers, pinches and long presses work as before. Sliders, switches and
+// other tracking controls, text, web views and video scrubbers keep their
+// drags. Off together with the back swipe.
+static const CGFloat NFBSwipeTapSlop = 14.0;
+static const void* NFBSwipeTapGuardKey = &NFBSwipeTapGuardKey;
+
+@interface NFBSwipeTapGuard : UIGestureRecognizer <UIGestureRecognizerDelegate>
+@property (nonatomic) CGPoint start;
+@property (nonatomic) BOOL tracking;
+@end
+
+@implementation NFBSwipeTapGuard
+
+- (instancetype)init {
+    self = [super initWithTarget:nil action:NULL];
+    if (self) {
+        self.delegate = self;
+        self.cancelsTouchesInView = YES;
+        self.delaysTouchesBegan = NO;
+        self.delaysTouchesEnded = NO;
+    }
+    return self;
+}
+
+- (void)touchesBegan:(NSSet<UITouch*>*)touches withEvent:(UIEvent*)event {
+    if (self.tracking || touches.count != 1 || event.allTouches.count > 1 || !NFBBackEnabled()) {
+        if (self.state == UIGestureRecognizerStatePossible) self.state = UIGestureRecognizerStateFailed;
+        return;
+    }
+    self.tracking = YES;
+    self.start = [touches.anyObject locationInView:self.view];
+}
+
+- (void)touchesMoved:(NSSet<UITouch*>*)touches withEvent:(UIEvent*)event {
+    if (self.state != UIGestureRecognizerStatePossible || !self.tracking) return;
+    if (event.allTouches.count > 1) {
+        self.state = UIGestureRecognizerStateFailed;
+        return;
+    }
+    UITouch* touch = touches.anyObject;
+    CGPoint point = [touch locationInView:self.view];
+    if (hypot(point.x - self.start.x, point.y - self.start.y) <= NFBSwipeTapSlop) return;
+    if ([NFBSwipeTapGuard keepsDrag:touch]) {
+        self.state = UIGestureRecognizerStateFailed;
+        return;
+    }
+    // UIScrollView's private recognizer that holds touches back from its content.
+    for (UIGestureRecognizer* recognizer in touch.gestureRecognizers) {
+        if (recognizer.delaysTouchesBegan && [recognizer.view isKindOfClass:UIScrollView.class] && ![recognizer isKindOfClass:UIPanGestureRecognizer.class]) {
+            recognizer.enabled = NO;
+            recognizer.enabled = YES;
+        }
+    }
+    self.state = UIGestureRecognizerStateBegan;
+}
+
+- (void)touchesEnded:(NSSet<UITouch*>*)touches withEvent:(UIEvent*)event {
+    BOOL active = self.state == UIGestureRecognizerStateBegan || self.state == UIGestureRecognizerStateChanged;
+    self.state = active ? UIGestureRecognizerStateEnded : UIGestureRecognizerStateFailed;
+}
+
+- (void)touchesCancelled:(NSSet<UITouch*>*)touches withEvent:(UIEvent*)event {
+    BOOL active = self.state == UIGestureRecognizerStateBegan || self.state == UIGestureRecognizerStateChanged;
+    self.state = active ? UIGestureRecognizerStateCancelled : UIGestureRecognizerStateFailed;
+}
+
+- (void)reset {
+    [super reset];
+    self.tracking = NO;
+}
+
+// Never in anyone's way: it only takes the touch away from views.
+- (BOOL)gestureRecognizer:(UIGestureRecognizer*)gesture
+    shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer*)other {
+    return YES;
+}
+
+- (BOOL)canPreventGestureRecognizer:(UIGestureRecognizer*)prevented {
+    return NO;
+}
+
+// Views whose own drag is the point of touching them.
++ (BOOL)keepsDrag:(UITouch*)touch {
+    for (UIView* view = touch.view; view != nil; view = view.superview) {
+        if ([view conformsToProtocol:@protocol(UITextInput)]) return YES;
+        // Sliders, switches, scrubbers: controls that track the finger.
+        if ([view isKindOfClass:UIControl.class] && ![view isKindOfClass:UIButton.class]) return YES;
+        NSString* name = NSStringFromClass(view.class);
+        if ([name hasPrefix:@"WK"] || [name containsString:@"PlayerBar"] || [name containsString:@"Scrub"] || [name containsString:@"Seek"] || [name containsString:@"Slider"]) {
+            return YES;
+        }
+    }
+    return NO;
+}
+
++ (void)installOnWindow:(UIWindow*)window {
+    if (objc_getAssociatedObject(window, NFBSwipeTapGuardKey) != nil) return;
+    NFBSwipeTapGuard* guard = [NFBSwipeTapGuard new];
+    [window addGestureRecognizer:guard];
+    objc_setAssociatedObject(window, NFBSwipeTapGuardKey, guard, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+}
+
 @end
 
 @interface NFBBackCoordinator : NSObject <UIGestureRecognizerDelegate>
@@ -937,6 +1055,7 @@ static void NFBShowToast(UIWindow* window, NSString* text) {
     pan.delaysTouchesBegan = NO;
     [window addGestureRecognizer:pan];
     objc_setAssociatedObject(window, NFBBackAttachedKey, pan, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    [NFBSwipeTapGuard installOnWindow:window];
 }
 
 - (void)windowChanged:(NSNotification*)notification {
