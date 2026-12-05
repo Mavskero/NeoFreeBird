@@ -382,9 +382,21 @@ static BOOL NFBSelectFirstTab(UIViewController* appNavigation) {
 
 #pragma mark - Toast
 
+static __weak UILabel* NFBCurrentToast;
+
+// Takes the "swipe again to leave" notice away at once (the offer no longer holds).
+static void NFBHideToast(void) {
+    UILabel* label = NFBCurrentToast;
+    if (label == nil) return;
+    NFBCurrentToast = nil;
+    [UIView animateWithDuration:0.15
+        animations:^{ label.alpha = 0.0; }
+        completion:^(__unused BOOL finished) { [label removeFromSuperview]; }];
+}
+
 static void NFBShowToast(UIWindow* window, NSString* text) {
     if (window == nil || text.length == 0) return;
-    static UILabel* current;
+    UILabel* current = NFBCurrentToast;
     [current removeFromSuperview];
 
     UILabel* label = [UILabel new];
@@ -406,7 +418,7 @@ static void NFBShowToast(UIWindow* window, NSString* text) {
     label.frame = CGRectMake((CGRectGetWidth(window.bounds) - width) / 2.0, bottom - height, width, height);
     label.alpha = 0.0;
     [window addSubview:label];
-    current = label;
+    NFBCurrentToast = label;
 
     [UIView animateWithDuration:0.2 animations:^{ label.alpha = 1.0; }];
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(NFBBackExitWindow * NSEC_PER_SEC)),
@@ -415,7 +427,7 @@ static void NFBShowToast(UIWindow* window, NSString* text) {
                            animations:^{ label.alpha = 0.0; }
                            completion:^(__unused BOOL finished) {
                                [label removeFromSuperview];
-                               if (current == label) current = nil;
+                               if (NFBCurrentToast == label) NFBCurrentToast = nil;
                            }];
                    });
 }
@@ -511,6 +523,56 @@ static void NFBShowToast(UIWindow* window, NSString* text) {
 // drags. Off together with the back swipe.
 static const CGFloat NFBSwipeTapSlop = 14.0;
 static const void* NFBSwipeTapGuardKey = &NFBSwipeTapGuardKey;
+
+#pragma mark - Touch counter
+
+// Counts touch sequences in the app's windows without taking part in them, so "swipe again
+// to leave" can tell whether anything (a tap, a scroll, opening a page) happened between
+// the refresh and the next swipe: only the very next touch may be the leaving swipe.
+static NSUInteger NFBTouchCount = 0;
+static void (^NFBTouchCountChanged)(void);
+
+@interface NFBTouchCounter : UIGestureRecognizer <UIGestureRecognizerDelegate>
+@end
+
+@implementation NFBTouchCounter
+
+- (instancetype)init {
+    if ((self = [super initWithTarget:nil action:nil])) {
+        self.delegate = self;
+        self.cancelsTouchesInView = NO;
+        self.delaysTouchesBegan = NO;
+        self.delaysTouchesEnded = NO;
+    }
+    return self;
+}
+
+- (void)touchesBegan:(NSSet<UITouch*>*)touches withEvent:(UIEvent*)event {
+    BOOL fresh = YES;
+    for (UITouch* touch in (event.allTouches ?: touches)) {
+        if (touch.phase != UITouchPhaseBegan) fresh = NO;
+    }
+    if (fresh) {
+        NFBTouchCount += 1;
+        if (NFBTouchCountChanged) NFBTouchCountChanged();
+    }
+    self.state = UIGestureRecognizerStateFailed;
+}
+
+- (BOOL)gestureRecognizer:(__unused UIGestureRecognizer*)gesture
+    shouldRecognizeSimultaneouslyWithGestureRecognizer:(__unused UIGestureRecognizer*)other {
+    return YES;
+}
+
+- (BOOL)canPreventGestureRecognizer:(__unused UIGestureRecognizer*)prevented {
+    return NO;
+}
+
+- (BOOL)canBePreventedByGestureRecognizer:(__unused UIGestureRecognizer*)preventing {
+    return NO;
+}
+
+@end
 
 @interface NFBSwipeTapGuard : UIGestureRecognizer <UIGestureRecognizerDelegate>
 @property (nonatomic) CGPoint start;
@@ -616,6 +678,8 @@ static const void* NFBSwipeTapGuardKey = &NFBSwipeTapGuardKey;
 @property (nonatomic, strong) UIImpactFeedbackGenerator* haptic;
 @property (nonatomic, strong) UIImpactFeedbackGenerator* refreshHaptic;
 @property (nonatomic, strong) NSDate* exitArmedAt;
+// The touch that armed "swipe again to leave" (see NFBTouchCounter).
+@property (nonatomic, assign) NSUInteger exitArmedTouch;
 @property (nonatomic, assign) BOOL keyboardShown;
 + (instancetype)shared;
 @end
@@ -625,8 +689,37 @@ static const void* NFBSwipeTapGuardKey = &NFBSwipeTapGuardKey;
 + (instancetype)shared {
     static NFBBackCoordinator* shared;
     static dispatch_once_t once;
-    dispatch_once(&once, ^{ shared = [NFBBackCoordinator new]; });
+    dispatch_once(&once, ^{
+        shared = [NFBBackCoordinator new];
+        __weak NFBBackCoordinator* weakShared = shared;
+        NFBTouchCountChanged = ^{
+            NFBBackCoordinator* coordinator = weakShared;
+            // A second touch since arming: the offer is over, and its notice goes.
+            if (coordinator.exitArmedAt != nil && NFBTouchCount > coordinator.exitArmedTouch + 1) {
+                [coordinator disarmExit];
+            }
+        };
+    });
     return shared;
+}
+
+// "Swipe again to leave" holds only within the time window and only if this swipe is the
+// very next touch after the one that armed it.
+- (BOOL)exitArmedNow {
+    return self.exitArmedAt != nil && -self.exitArmedAt.timeIntervalSinceNow < NFBBackExitWindow &&
+           NFBTouchCount == self.exitArmedTouch + 1;
+}
+
+- (void)armExit:(UIWindow*)window {
+    self.exitArmedAt = [NSDate date];
+    self.exitArmedTouch = NFBTouchCount;
+    NFBShowToast(window, [[BHTBundle sharedBundle] localizedStringForKey:@"ANDROID_BACK_GESTURE_EXIT_TOAST"]);
+}
+
+- (void)disarmExit {
+    if (self.exitArmedAt == nil) return;
+    self.exitArmedAt = nil;
+    NFBHideToast();
 }
 
 #pragma mark Back stack
@@ -771,7 +864,7 @@ static const void* NFBSwipeTapGuardKey = &NFBSwipeTapGuardKey;
 
     // 8. just refreshed: leave the app
     BOOL exitOn = [BHTSettings boolForKey:NFBBackGestureExitKey] && window.isKeyWindow;
-    if (exitOn && self.exitArmedAt != nil && -self.exitArmedAt.timeIntervalSinceNow < NFBBackExitWindow) {
+    if (exitOn && [self exitArmedNow]) {
         *target = window;
         return NFBBackActionExitApp;
     }
@@ -789,7 +882,7 @@ static const void* NFBSwipeTapGuardKey = &NFBSwipeTapGuardKey;
 }
 
 - (void)performAction:(NFBBackAction)action target:(id)target window:(UIWindow*)window {
-    if (action != NFBBackActionExitApp) self.exitArmedAt = nil;
+    if (action != NFBBackActionExitApp) [self disarmExit];
     switch (action) {
         case NFBBackActionKeyboard:
             if ([target isKindOfClass:UIResponder.class] && [target resignFirstResponder]) break;
@@ -837,8 +930,7 @@ static const void* NFBSwipeTapGuardKey = &NFBSwipeTapGuardKey;
                 [self.refreshHaptic impactOccurred];
             }
             if ([BHTSettings boolForKey:NFBBackGestureExitKey] && window.isKeyWindow) {
-                self.exitArmedAt = [NSDate date];
-                NFBShowToast(window, [[BHTBundle sharedBundle] localizedStringForKey:@"ANDROID_BACK_GESTURE_EXIT_TOAST"]);
+                [self armExit:window];
             }
             break;
         }
@@ -878,7 +970,7 @@ static const void* NFBSwipeTapGuardKey = &NFBSwipeTapGuardKey;
             NFBSelectFirstTab(target);
             break;
         case NFBBackActionExitApp:
-            if (self.exitArmedAt != nil && -self.exitArmedAt.timeIntervalSinceNow < NFBBackExitWindow) {
+            if ([self exitArmedNow]) {
                 self.exitArmedAt = nil;
                 // same as pressing the home button: the app goes to the background
                 SEL suspend = NSSelectorFromString(@"suspend");
@@ -886,8 +978,7 @@ static const void* NFBSwipeTapGuardKey = &NFBSwipeTapGuardKey;
                     ((void (*)(id, SEL))objc_msgSend)(UIApplication.sharedApplication, suspend);
                 }
             } else {
-                self.exitArmedAt = [NSDate date];
-                NFBShowToast(window, [[BHTBundle sharedBundle] localizedStringForKey:@"ANDROID_BACK_GESTURE_EXIT_TOAST"]);
+                [self armExit:window];
             }
             break;
         case NFBBackActionNone:
@@ -1057,6 +1148,7 @@ static const void* NFBSwipeTapGuardKey = &NFBSwipeTapGuardKey;
     [window addGestureRecognizer:pan];
     objc_setAssociatedObject(window, NFBBackAttachedKey, pan, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     [NFBSwipeTapGuard installOnWindow:window];
+    [window addGestureRecognizer:[NFBTouchCounter new]];
 }
 
 - (void)windowChanged:(NSNotification*)notification {
