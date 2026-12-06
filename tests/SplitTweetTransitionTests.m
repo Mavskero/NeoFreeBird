@@ -12,14 +12,37 @@
 }
 @end
 
-@implementation BHTSplitTweetState
-- (void)scheduleUpdate {
+BOOL NFBBackGestureReplacesSplitClose(void) {
+    return YES;
 }
+
+// Exercise the legacy path with X's synchronous split setter represented by a
+// container that immediately applies the two primary widths.
+@interface TestNativeSplit : UIViewController
+@property (nonatomic, strong) UINavigationController* currentTabNavigationController;
+@end
+
+@implementation TestNativeSplit
+- (id)delegate { return self; }
+- (void)setDisplayExtendedContent:(BOOL)visible animated:(BOOL)animated {
+    CGRect frame = self.view.bounds;
+    if (visible) frame.size.width = floor(frame.size.width * 0.55);
+    self.currentTabNavigationController.view.frame = frame;
+}
+@end
+
+@interface BHTSplitTweetState (Tests)
+- (UINavigationController*)currentPrimary;
+- (void)setDetailVisible:(BOOL)visible animated:(BOOL)animated;
 @end
 
 #pragma mark - X-fidelity mock cell & TFNDataViewController
 
+@implementation TFNAvatarImageView
+@end
+
 @interface MockStatusCell : UITableViewCell
+@property (nonatomic, strong) TFNAvatarImageView* avatar;
 @property (nonatomic, strong) UILabel* bodyLabel;
 @property (nonatomic, strong) CALayer* mediaCardLayer;
 @property (nonatomic) CGFloat appliedMetricsWidth;
@@ -33,6 +56,8 @@
     if (self) {
         self.clipsToBounds = NO;
         self.contentView.clipsToBounds = NO;
+        _avatar = [TFNAvatarImageView new];
+        [self.contentView addSubview:_avatar];
         _bodyLabel = [UILabel new];
         _bodyLabel.numberOfLines = 0;
         _bodyLabel.font = [UIFont systemFontOfSize:20];
@@ -46,7 +71,7 @@
 }
 
 + (CGFloat)heightForText:(NSString*)text width:(CGFloat)width {
-    CGFloat contentWidth = MAX(100.0, width - 44.0);
+    CGFloat contentWidth = MAX(100.0, MIN(width, 620) - 90.0);
     CGRect box = [text boundingRectWithSize:CGSizeMake(contentWidth, CGFLOAT_MAX)
                                     options:NSStringDrawingUsesLineFragmentOrigin | NSStringDrawingUsesFontLeading
                                  attributes:@{NSFontAttributeName: [UIFont systemFontOfSize:20]}
@@ -56,10 +81,12 @@
 
 - (void)applyMetricsWidth:(CGFloat)width {
     self.appliedMetricsWidth = width;
-    CGFloat contentWidth = MAX(100.0, width - 44.0);
+    CGFloat contentWidth = MAX(100.0, MIN(width, 620) - 90.0);
     CGSize fit = [self.bodyLabel sizeThatFits:CGSizeMake(contentWidth, CGFLOAT_MAX)];
     self.requiredHeightForAppliedWidth = ceil(fit.height) + 28.0 + 44.0;
-    self.bodyLabel.frame = CGRectMake(22.0, 14.0, contentWidth, ceil(fit.height));
+    CGFloat avatarX = MAX(0, (width - 620) / 2.0) + 12;
+    self.avatar.frame = CGRectMake(avatarX, 10, 36, 36);
+    self.bodyLabel.frame = CGRectMake(avatarX + 48, 14, contentWidth, ceil(fit.height));
     // Non-view CALayer sublayer: changes to frame/bounds animate implicitly for 0.25s
     // unless CATransaction.disableActions is YES.
     self.mediaCardLayer.frame = CGRectMake(22.0, CGRectGetMaxY(self.bodyLabel.frame) + 8.0, contentWidth, 30.0);
@@ -191,6 +218,7 @@
     MockStatusCell* cell = [tableView dequeueReusableCellWithIdentifier:@"status"];
     if (!cell) cell = [[MockStatusCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:@"status"];
     cell.bodyLabel.text = [self textForRow:indexPath.row];
+    cell.avatar.backgroundColor = indexPath.row == 20 ? UIColor.magentaColor : UIColor.darkGrayColor;
     CGFloat width = self.cachedLayoutWidth > 0 ? self.cachedLayoutWidth : CGRectGetWidth(tableView.bounds);
     [cell applyMetricsWidth:width];
     return cell;
@@ -282,6 +310,7 @@
 @property (nonatomic, strong) UIWindow* window;
 @property (nonatomic, strong) BHTSplitTweetHostController* host;
 @property (nonatomic, strong) MockLegacyPagingViewController* pager;
+@property (nonatomic, strong) TestNativeSplit* nativeSplit;
 @property (nonatomic, strong) MockTFNDataViewController* activeFeed;
 @property (nonatomic, strong) CADisplayLink* link;
 @property (nonatomic, strong) NSMutableArray* results;
@@ -289,6 +318,12 @@
 @property (nonatomic) NSInteger phase;
 @property (nonatomic) NSInteger frames;
 @property (nonatomic) CGFloat originalY;
+@property (nonatomic) CGFloat originalAvatarX;
+@property (nonatomic) NSInteger markerY;
+@property (nonatomic) BOOL sawAvatarInTransit;
+@property (nonatomic) BOOL injectedLateLayout;
+@property (nonatomic) NSInteger exposedDuplicateFrames;
+@property (nonatomic, weak) UIView* duplicateHeader;
 @property (nonatomic) CGFloat maxOpenDrift;
 @property (nonatomic) CGFloat maxCloseDrift;
 @property (nonatomic) NSInteger staleLayoutFrames;
@@ -339,6 +374,17 @@
     return CGRectGetMinY([self.activeFeed.tableView convertRect:[self.activeFeed.tableView rectForRowAtIndexPath:self.clicked] toView:self.window]);
 }
 
+- (BHTTweetColumnCover*)cover {
+    for (UIView* view in self.host.view.subviews)
+        if ([view isKindOfClass:BHTTweetColumnCover.class]) return (BHTTweetColumnCover*)view;
+    return nil;
+}
+
+- (CGFloat)avatarX {
+    UIView* avatar = ((MockStatusCell*)[self.activeFeed.tableView cellForRowAtIndexPath:self.clicked]).avatar;
+    return CGRectGetMinX([avatar convertRect:avatar.bounds toView:self.window]);
+}
+
 - (void)inspectActiveFeedForStaleState {
     CGFloat expectedWidth = CGRectGetWidth(self.host.content.view.bounds);
     BOOL stale = self.activeFeed.needsReload ||
@@ -365,13 +411,83 @@
     [self record:name passed:(isfinite(drift) && drift < 1.0) extra:@{@"max_anchor_drift_points": @(drift)}];
 }
 
+// Scan the rendered pixels, including UIKit's snapshot surfaces. Checking only
+// the live cell's frame misses both a duplicated header and a blank snapshot.
+- (void)checkVisibleAvatar:(CGImageRef)image stage:(NSString*)stage {
+    size_t width = CGImageGetWidth(image), height = CGImageGetHeight(image);
+    NSMutableData* pixels = [NSMutableData dataWithLength:4 * width * height];
+    CGColorSpaceRef space = CGColorSpaceCreateDeviceRGB();
+    CGContextRef context = CGBitmapContextCreate(pixels.mutableBytes, width, height, 8, 4 * width, space,
+                                                kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
+    CGContextDrawImage(context, CGRectMake(0, 0, width, height), image);
+    CGContextRelease(context);
+    CGColorSpaceRelease(space);
+    const uint8_t* bytes = pixels.bytes;
+    NSInteger first = -1, last = -1;
+    for (size_t y = 0; y < height; ++y) {
+        size_t colored = 0;
+        for (size_t x = 0; x < width / 2; ++x) {
+            const uint8_t* p = bytes + 4 * (y * width + x);
+            if (p[0] > 220 && p[1] < 45 && p[2] > 220) ++colored;
+        }
+        if (colored >= 16) {
+            if (first < 0) first = (NSInteger)y;
+            last = (NSInteger)y;
+        }
+    }
+    if ([stage isEqualToString:@"before.png"]) self.markerY = first;
+    [self record:[@"visible_avatar_" stringByAppendingString:stage]
+          passed:first >= 0 && labs(first - self.markerY) <= 1 && labs(last - first + 1 - 36) <= 1
+           extra:@{@"top": @(first), @"bottom": @(last)}];
+}
+
 - (void)screenshot:(NSString*)name {
-    UIGraphicsImageRenderer* renderer = [[UIGraphicsImageRenderer alloc] initWithBounds:self.window.bounds];
+    UIGraphicsImageRendererFormat* format = [UIGraphicsImageRendererFormat defaultFormat];
+    format.scale = 1;
+    UIGraphicsImageRenderer* renderer = [[UIGraphicsImageRenderer alloc] initWithBounds:self.window.bounds format:format];
     UIImage* image = [renderer imageWithActions:^(UIGraphicsImageRendererContext* context) {
         [self.window drawViewHierarchyInRect:self.window.bounds afterScreenUpdates:NO];
     }];
+    [self checkVisibleAvatar:image.CGImage stage:name];
     NSString* documents = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
     [UIImagePNGRepresentation(image) writeToFile:[documents stringByAppendingPathComponent:name] atomically:YES];
+}
+
+- (void)prepareNativeSplit {
+    TestNativeSplit* split = [TestNativeSplit new];
+    split.currentTabNavigationController = [[UINavigationController alloc] initWithRootViewController:[UIViewController new]];
+    [self.host addChildViewController:split];
+    split.view.frame = self.host.view.bounds;
+    [self.host.view addSubview:split.view];
+    [split didMoveToParentViewController:self.host];
+    [split addChildViewController:split.currentTabNavigationController];
+    [split.view addSubview:split.currentTabNavigationController.view];
+    [split.currentTabNavigationController didMoveToParentViewController:split];
+    [split setDisplayExtendedContent:NO animated:NO];
+    self.nativeSplit = split;
+}
+
+- (void)checkNativeOpening {
+    TestNativeSplit* split = self.nativeSplit;
+    BHTSplitTweetState* state = [BHTSplitTweetState new];
+    state.split = (T1AppSplitViewController*)split;
+    CGFloat wideWidth = CGRectGetWidth(split.currentTabNavigationController.view.bounds);
+    [state setDetailVisible:YES animated:YES];
+    CGFloat narrowWidth = CGRectGetWidth(split.currentTabNavigationController.view.bounds);
+    BOOL hasCover = [split.view.subviews.lastObject isKindOfClass:BHTTweetColumnCover.class];
+    [state setDetailVisible:NO animated:NO];
+    [self record:@"native_split_open_and_interrupt"
+          passed:hasCover && !state.nativeOpenAnimator && split.view.subviews.count == 1 &&
+                 CGRectGetWidth(split.currentTabNavigationController.view.bounds) == CGRectGetWidth(split.view.bounds)
+           extra:@{@"cover": @(hasCover), @"before": @(wideWidth), @"open": @(narrowWidth),
+                   @"closed": @(CGRectGetWidth(split.currentTabNavigationController.view.bounds)),
+                   @"remaining_subviews": @(split.view.subviews.count),
+                   @"primary_found": @([state currentPrimary] != nil),
+                   @"in_window": @(split.currentTabNavigationController.view.window != nil),
+                   @"animations_enabled": @(UIView.areAnimationsEnabled)}];
+    [split willMoveToParentViewController:nil];
+    [split.view removeFromSuperview];
+    [split removeFromParentViewController];
 }
 
 - (void)frame:(CADisplayLink*)link {
@@ -390,6 +506,7 @@
         self.frames = 0;
     } else if (self.phase == 1 && self.frames >= 4) {
         self.originalY = [self rowY];
+        self.originalAvatarX = [self avatarX];
         UITableViewCell* cell = [self.activeFeed.tableView cellForRowAtIndexPath:self.clicked];
         NSCAssert(cell != nil, @"Clicked row must be visible on page 1");
         BHTTweetScrollAnchor* touchedAnchor = [BHTTweetScrollAnchor anchorForTouchedView:cell.contentView];
@@ -427,7 +544,37 @@
         self.frames = 0;
     } else if (self.phase == 2) {
         [self inspectActiveFeedForStaleState];
-        self.maxOpenDrift = MAX(self.maxOpenDrift, fabs([self rowY] - self.originalY));
+        BHTTweetColumnCover* cover = [self cover];
+        if (cover) {
+            CALayer* surface = cover.subviews.firstObject.layer.presentationLayer;
+            CALayer* window = self.window.layer.presentationLayer;
+            if (surface && window) {
+                CGFloat x = [surface convertPoint:CGPointMake(self.originalAvatarX, self.originalY) toLayer:window].x;
+                self.sawAvatarInTransit |= x < self.originalAvatarX - 1 && x > [self avatarX] + 1;
+            }
+        } else {
+            self.maxOpenDrift = MAX(self.maxOpenDrift, fabs([self rowY] - self.originalY));
+        }
+        // A late app update can draw an extra header and move the entire post
+        // after the synchronous reload. Make this visible in baseline recordings.
+        if (self.frames == 2 && self.host.columnAnimator) {
+            MockStatusCell* row = [self.activeFeed.tableView cellForRowAtIndexPath:self.clicked];
+            UIView* duplicate = [row.avatar snapshotViewAfterScreenUpdates:NO];
+            duplicate.backgroundColor = UIColor.magentaColor;
+            duplicate.frame = CGRectOffset(row.avatar.frame, 0, 53);
+            [row.contentView addSubview:duplicate];
+            self.duplicateHeader = duplicate;
+            [UIView animateWithDuration:0.32 animations:^{
+                duplicate.transform = CGAffineTransformMakeTranslation(2, 0);
+            } completion:^(BOOL finished) {
+                [duplicate removeFromSuperview];
+            }];
+            CGPoint offset = self.activeFeed.tableView.contentOffset;
+            offset.y += 32;
+            [self.activeFeed.tableView setContentOffset:offset animated:NO];
+            self.injectedLateLayout = YES;
+        }
+        if (!cover && self.duplicateHeader.superview) self.exposedDuplicateFrames++;
         CALayer* layer = self.host.detail.view.layer.presentationLayer;
         CGFloat restingDetailX = CGRectGetMaxX(self.host.content.view.frame) + CGRectGetWidth(self.host.divider.bounds);
         if (layer) {
@@ -437,11 +584,17 @@
             CGFloat overshoot = restingDetailX - CGRectGetMinX(layer.frame);
             if (overshoot > self.maxDetailOvershoot) self.maxDetailOvershoot = overshoot;
         }
-        if (!self.midScreenshotTaken && self.frames == 2) {
+        if (!self.midScreenshotTaken && self.frames == 4) {
             self.midScreenshotTaken = YES;
             [self screenshot:@"mid_open.png"];
         }
-        if (!self.host.columnAnimator) {
+        if (!self.host.columnAnimator && !self.cover) {
+            [self record:@"avatar_passes_between_wide_and_narrow_positions"
+                  passed:self.sawAvatarInTransit && self.originalAvatarX - [self avatarX] > 10
+                   extra:@{@"from": @(self.originalAvatarX), @"to": @([self avatarX])}];
+            [self record:@"late_row_update_settled_before_reveal"
+                  passed:self.injectedLateLayout && self.exposedDuplicateFrames == 0 && !self.duplicateHeader.superview && fabs([self rowY] - self.originalY) < 1
+                   extra:@{@"exposed_duplicate_frames": @(self.exposedDuplicateFrames)}];
             [self record:@"animated_open_clicked_row" drift:self.maxOpenDrift];
             [self record:@"zero_stale_left_frames_on_open"
                   passed:(self.staleLayoutFrames == 0 && self.activeFeed.asyncTimerFireCount == 0)
@@ -493,6 +646,7 @@
         [self.host setDetailVisible:YES animated:YES completion:nil];
         [self.host finishColumnAnimation];
         [self.host setDetailVisible:NO animated:NO completion:nil];
+        [self record:@"interruption_removes_cover" passed:!self.cover extra:nil];
         [self record:@"interrupted_open_close_open" drift:fabs([self rowY] - self.originalY)];
         BHTTweetScrollAnchor* stale = [BHTTweetScrollAnchor anchorForTouchedView:[self.activeFeed.tableView cellForRowAtIndexPath:self.clicked]];
         self.activeFeed.rowCount = 0;
@@ -500,6 +654,11 @@
         [self.activeFeed.tableView layoutIfNeeded];
         [stale restore];
         [self record:@"removed_row_is_ignored" passed:YES extra:nil];
+        [self prepareNativeSplit];
+        self.phase = 5;
+        self.frames = 0;
+    } else if (self.phase == 5 && self.frames >= 3) {
+        [self checkNativeOpening];
         [self.link invalidate];
         self.link = nil;
         BOOL passed = YES;

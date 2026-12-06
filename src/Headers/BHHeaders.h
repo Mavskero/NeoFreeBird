@@ -84,6 +84,8 @@
 @property (nonatomic) BOOL updateScheduled;
 @property (nonatomic) BOOL waitingForTransition;
 @property (nonatomic) BOOL nativeColumnTransitioning;
+@property (nonatomic, strong) UIViewPropertyAnimator* nativeOpenAnimator;
+- (void)finishNativeOpening;
 @property (nonatomic, strong) BHTTweetScrollAnchor* pendingSelection;
 @property (nonatomic, strong) BHTTweetScrollAnchor* nativeScrollAnchor;
 @property (nonatomic, strong) BHTTweetOpenTrace* openTrace;

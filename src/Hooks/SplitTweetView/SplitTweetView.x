@@ -49,6 +49,7 @@
         [animator stopAnimation:NO];
         [animator finishAnimationAtPosition:UIViewAnimatingPositionEnd];
     }
+    [BHTTweetColumnCover dismissInContainer:self.viewIfLoaded];
 }
 
 - (void)setDetailVisible:(BOOL)visible animated:(BOOL)animated completion:(void (^)(void))completion {
@@ -73,8 +74,13 @@
                                                                                          : [BHTTweetScrollAnchor anchorInView:self.content.view];
         self.lastOpenedAnchor = nil;
     }
-    BOOL animate = animated && self.appeared && self.view.window &&
-                   !UIAccessibilityIsReduceMotionEnabled() && UIView.areAnimationsEnabled;
+    BOOL onScreenTransition = animated && self.appeared && self.view.window;
+    BOOL animate = onScreenTransition && !UIAccessibilityIsReduceMotionEnabled() && UIView.areAnimationsEnabled;
+    BHTTweetColumnCover* cover = nil;
+    if (visible && onScreenTransition) {
+        cover = [BHTTweetColumnCover captureContent:self.content.view inContainer:self.view anchor:self.columnAnchor];
+        if (cover) [self.view insertSubview:cover aboveSubview:self.content.view];
+    }
     BOOL forwardAppearance = self.appeared;
     if (visible) {
         [self addChildViewController:self.detail];
@@ -120,6 +126,7 @@
     __weak BHTSplitTweetHostController* weakSelf = self;
     void (^slide)(void) = ^{
         BHTSplitTweetHostController* host = weakSelf;
+        [cover moveToContent:host.content.view anchor:host.columnAnchor];
         host.detail.view.transform = visible ? CGAffineTransformIdentity : offscreen;
         host.divider.transform = visible ? CGAffineTransformIdentity : offscreen;
     };
@@ -144,7 +151,9 @@
             host.flushingLayout = NO;
         } else {
             BHTPerformWithoutAnimation(^{
+                if (cover) BHTFlushSplitColumnView(host.content.view);
                 [host.columnAnchor restore];
+                [cover revealWhenSettled:host.columnAnchor];
             });
         }
         host.columnAnchor = nil;
@@ -154,12 +163,8 @@
         [BHTTweetState(host) scheduleUpdate];
     };
     if (animate) {
-        // Critically damped spring avoids overshooting into the left column or
-        // pulling away from the trailing edge while sliding in.
-        UISpringTimingParameters* timing = [[UISpringTimingParameters alloc] initWithDampingRatio:1.0];
         UIViewPropertyAnimator* animator = [[UIViewPropertyAnimator alloc]
-            initWithDuration:CATransaction.animationDuration
-            timingParameters:timing];
+            initWithDuration:0.24 curve:UIViewAnimationCurveEaseOut animations:nil];
         self.columnAnimator = animator;
         [animator addAnimations:slide];
         [animator addCompletion:finish];
@@ -294,13 +299,27 @@ BOOL NFBBackGestureReplacesSplitClose(void); // BackGesture.m
     [self setDetailVisible:visible animated:NO];
 }
 
+- (void)finishNativeOpening {
+    UIViewPropertyAnimator* animator = self.nativeOpenAnimator;
+    if (animator.state == UIViewAnimatingStateActive) {
+        [animator stopAnimation:NO];
+        [animator finishAnimationAtPosition:UIViewAnimatingPositionEnd];
+    }
+    if (!self.glassHost) [BHTTweetColumnCover dismissInContainer:self.split.viewIfLoaded];
+}
+
 - (void)setDetailVisible:(BOOL)visible animated:(BOOL)animated {
     if (self.glassHost) {
         [self.glassHost setDetailVisible:visible animated:animated completion:nil];
     } else {
-        BHTTweetScrollAnchor* anchor = self.nativeScrollAnchor ?: [BHTTweetScrollAnchor anchorInView:[self currentPrimary].viewIfLoaded];
+        [self finishNativeOpening];
+        UIView* content = [self currentPrimary].viewIfLoaded;
+        BHTTweetScrollAnchor* anchor = self.nativeScrollAnchor ?: [BHTTweetScrollAnchor anchorInView:content];
         self.nativeScrollAnchor = nil;
-        // X's legacy animator also animates the feed's row reflow.
+        BHTTweetColumnCover* cover = nil;
+        if (visible && animated) {
+            cover = [BHTTweetColumnCover captureContent:content inContainer:self.split.view anchor:anchor];
+        }
         BHTPerformWithoutAnimation(^{
             [self.split setDisplayExtendedContent:visible animated:NO];
             [self.split.viewIfLoaded layoutIfNeeded];
@@ -308,6 +327,30 @@ BOOL NFBBackGestureReplacesSplitClose(void); // BackGesture.m
             [anchor restore];
         });
         self.nativeColumnTransitioning = NO;
+        if (cover && CGRectGetWidth(cover.bounds) > CGRectGetWidth(content.bounds) + 1) {
+            [self.split.view addSubview:cover];
+            if (UIAccessibilityIsReduceMotionEnabled() || !UIView.areAnimationsEnabled) {
+                BHTPerformWithoutAnimation(^{ [cover moveToContent:content anchor:anchor]; });
+                [cover revealWhenSettled:anchor];
+                return;
+            }
+            UIViewPropertyAnimator* animator = [[UIViewPropertyAnimator alloc]
+                initWithDuration:0.24 curve:UIViewAnimationCurveEaseOut animations:^{
+                    [cover moveToContent:content anchor:anchor];
+                }];
+            self.nativeOpenAnimator = animator;
+            __weak BHTSplitTweetState* weakSelf = self;
+            [animator addCompletion:^(UIViewAnimatingPosition position) {
+                BHTPerformWithoutAnimation(^{
+                    BHTFlushSplitColumnView(content);
+                    [anchor restore];
+                    [cover revealWhenSettled:anchor];
+                });
+                weakSelf.nativeOpenAnimator = nil;
+                [weakSelf scheduleUpdate];
+            }];
+            [animator startAnimation];
+        }
     }
 }
 
@@ -376,7 +419,6 @@ BOOL NFBBackGestureReplacesSplitClose(void); // BackGesture.m
 - (BOOL)showConversation:(UIViewController*)controller
              fromPrimary:(UINavigationController*)primary {
     CFTimeInterval routeTime = CACurrentMediaTime();
-    [self.glassHost finishColumnAnimation];
     if (self.updating || self.collapsed || !self.detail ||
         primary != [self currentPrimary] || ![self hasRoomForDetail] ||
         primary.presentedViewController || self.detail.presentedViewController ||
@@ -386,6 +428,8 @@ BOOL NFBBackGestureReplacesSplitClose(void); // BackGesture.m
         return NO;
     }
 
+    [self.glassHost finishColumnAnimation];
+    [self finishNativeOpening];
     BHTTweetScrollAnchor* anchor = self.pendingSelection;
     self.pendingSelection = nil;
     BOOL fromTap = anchor && routeTime - anchor.capturedAt < 1.0 &&
@@ -400,6 +444,7 @@ BOOL NFBBackGestureReplacesSplitClose(void); // BackGesture.m
     self.primary = primary;
     self.primaryScreen = primary.topViewController;
     self.conversation = controller;
+    BOOL opening = !self.active;
     self.active = YES;
     // X has already built this controller, including the account, tweet model,
     // reply sorting and navigation metadata. Only its destination changes.
@@ -419,7 +464,7 @@ BOOL NFBBackGestureReplacesSplitClose(void); // BackGesture.m
         }
         [self.detail setViewControllers:@[controller] animated:NO];
     });
-    [self setDetailVisible:YES animated:YES];
+    [self setDetailVisible:YES animated:opening];
     [self installCloseItem];
     self.updating = NO;
     [self.openTrace observeFirstFrameOfView:self.detail.view];
@@ -434,7 +479,7 @@ BOOL NFBBackGestureReplacesSplitClose(void); // BackGesture.m
         return;
     }
     if (self.updating || !self.active || !self.split.viewIfLoaded.window ||
-        self.glassHost.columnAnimator || self.nativeColumnTransitioning) {
+        self.glassHost.columnAnimator || self.nativeOpenAnimator || self.nativeColumnTransitioning) {
         return;
     }
     UINavigationController* primary = self.primary;
@@ -704,6 +749,16 @@ BOOL NFBBackGestureReplacesSplitClose(void); // BackGesture.m
 - (void)viewDidLayoutSubviews {
     %orig;
     [BHTTweetState(self) scheduleUpdate];
+}
+
+- (void)viewWillDisappear:(BOOL)animated {
+    [BHTTweetState(self) finishNativeOpening];
+    %orig;
+}
+
+- (void)viewWillTransitionToSize:(CGSize)size withTransitionCoordinator:(id<UIViewControllerTransitionCoordinator>)coordinator {
+    [BHTTweetState(self) finishNativeOpening];
+    %orig;
 }
 
 %end

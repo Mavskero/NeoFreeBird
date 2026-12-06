@@ -175,7 +175,7 @@ void BHTFlushSplitColumnView(UIView* rootView) {
     return best;
 }
 
-- (instancetype)refreshedAnchor {
+- (UIView*)currentCell {
     UIScrollView* list = self.scrollView;
     NSIndexPath* index = self.indexPath;
     if (!list || !index || !list.window) return nil;
@@ -191,6 +191,12 @@ void BHTFlushSplitColumnView(UIView* rootView) {
             [collection numberOfItemsInSection:index.section] != self.itemCount) return nil;
         cell = [collection cellForItemAtIndexPath:index];
     }
+    return cell;
+}
+
+- (instancetype)refreshedAnchor {
+    UIScrollView* list = self.scrollView;
+    UIView* cell = [self currentCell];
     if (!cell) return nil;
     CGRect visible = CGRectIntersection([cell convertRect:cell.bounds toView:list.window], list.window.bounds);
     if (CGRectIsNull(visible) || CGRectGetHeight(visible) < 1.0) return nil;
@@ -199,6 +205,8 @@ void BHTFlushSplitColumnView(UIView* rootView) {
 
 - (CGRect)itemRect {
     UIScrollView* list = self.scrollView;
+    UIView* cell = [self currentCell];
+    if (cell) return [cell convertRect:cell.bounds toView:list];
     NSIndexPath* index = self.indexPath;
     if ([list isKindOfClass:UITableView.class]) {
         UITableView* table = (UITableView*)list;
@@ -241,6 +249,135 @@ void BHTFlushSplitColumnView(UIView* rootView) {
     self.restoring = NO;
 }
 
+@end
+
+// Some feeds center the entire cell, others center only the status view inside it.
+static UIView* BHTFirstVisibleLandmark(UIView* view, Class kind) {
+    if (view.hidden || view.alpha < 0.01) return nil;
+    if ([view isKindOfClass:kind] && !CGRectIsEmpty(view.bounds)) return view;
+    for (UIView* child in view.subviews) {
+        UIView* landmark = BHTFirstVisibleLandmark(child, kind);
+        if (landmark) return landmark;
+    }
+    return nil;
+}
+
+// Only wait for short-lived changes that can move or duplicate a visible row.
+// A looping video or loading indicator must not hold the handoff open.
+static BOOL BHTMovesRowContent(CAAnimation* animation) {
+    if (animation.repeatCount > 1 || animation.repeatDuration > 1) return NO;
+    if ([animation isKindOfClass:CAAnimationGroup.class]) {
+        for (CAAnimation* child in ((CAAnimationGroup*)animation).animations) {
+            if (BHTMovesRowContent(child)) return YES;
+        }
+    }
+    if ([animation isKindOfClass:CATransition.class]) return YES;
+    if (![animation isKindOfClass:CAPropertyAnimation.class]) return NO;
+    NSString* path = ((CAPropertyAnimation*)animation).keyPath;
+    return [path hasPrefix:@"position"] || [path hasPrefix:@"bounds"] ||
+           [path hasPrefix:@"transform"] || [path isEqualToString:@"opacity"];
+}
+
+static BOOL BHTFeedIsAnimating(UIView* view) {
+    if (view.hidden) return NO;
+    for (NSString* key in view.layer.animationKeys) {
+        if (BHTMovesRowContent([view.layer animationForKey:key])) return YES;
+    }
+    // Outgoing cells and snapshots can be siblings of the selected cell.
+    for (UIView* child in view.subviews) {
+        if (view.clipsToBounds && !CGRectIntersectsRect(child.frame, view.bounds)) continue;
+        if (BHTFeedIsAnimating(child)) return YES;
+    }
+    return NO;
+}
+
+@implementation BHTTweetColumnCover {
+    UIView* _snapshot;
+    Class _landmarkClass;
+    CGFloat _initialX;
+    BHTTweetScrollAnchor* _revealAnchor;
+    CADisplayLink* _settleLink;
+    CFTimeInterval _deadline;
+    NSUInteger _stableFrames;
+}
+
++ (instancetype)captureContent:(UIView*)content inContainer:(UIView*)container anchor:(BHTTweetScrollAnchor*)anchor {
+    if (!content.window || content.window != container.window || CGRectIsEmpty(content.bounds)) return nil;
+    UIView* snapshot = [content snapshotViewAfterScreenUpdates:NO];
+    if (!snapshot) return nil;
+    BHTTweetColumnCover* cover = [[self alloc] initWithFrame:[content convertRect:content.bounds toView:container]];
+    cover.clipsToBounds = YES;
+    cover.userInteractionEnabled = NO;
+    cover.accessibilityElementsHidden = YES;
+    UIColor* background = anchor.scrollView.backgroundColor ?: content.backgroundColor;
+    cover.backgroundColor = background && CGColorGetAlpha(background.CGColor) == 1 ? background : UIColor.systemBackgroundColor;
+    cover->_snapshot = snapshot;
+    snapshot.frame = cover.bounds;
+    snapshot.autoresizingMask = UIViewAutoresizingNone;
+    [cover addSubview:snapshot];
+    UIView* cell = [anchor currentCell];
+    UIView* landmark = nil;
+    for (NSString* name in @[@"TFNAvatarImageView", @"T1StandardStatusView", @"UILabel"]) {
+        Class kind = NSClassFromString(name);
+        if (kind && (landmark = BHTFirstVisibleLandmark(cell, kind))) {
+            cover->_landmarkClass = kind;
+            break;
+        }
+    }
+    landmark = landmark ?: cell;
+    cover->_initialX = landmark ? CGRectGetMinX([landmark convertRect:landmark.bounds toView:content]) : NAN;
+    return cover;
+}
+
+- (void)moveToContent:(UIView*)content anchor:(BHTTweetScrollAnchor*)anchor {
+    UIView* cell = [anchor currentCell];
+    UIView* landmark = _landmarkClass ? BHTFirstVisibleLandmark(cell, _landmarkClass) : cell;
+    CGFloat dx = 0;
+    if (landmark && isfinite(_initialX)) {
+        dx = CGRectGetMinX([landmark convertRect:landmark.bounds toView:content]) - _initialX;
+    }
+    self.frame = [content convertRect:content.bounds toView:self.superview];
+    _snapshot.transform = CGAffineTransformMakeTranslation(dx, 0);
+}
+
++ (void)dismissInContainer:(UIView*)container {
+    for (UIView* view in container.subviews) {
+        if ([view isKindOfClass:self]) [view removeFromSuperview];
+    }
+}
+
+- (void)revealWhenSettled:(BHTTweetScrollAnchor*)anchor {
+    if (!anchor.scrollView.window || !self.window) {
+        [self removeFromSuperview];
+        return;
+    }
+    _revealAnchor = anchor;
+    _deadline = CACurrentMediaTime() + 0.35;
+    _settleLink = [CADisplayLink displayLinkWithTarget:self selector:@selector(checkLayout:)];
+    [_settleLink addToRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes];
+}
+
+- (void)checkLayout:(CADisplayLink*)link {
+    UIScrollView* list = _revealAnchor.scrollView;
+    if (!list || list.window != self.window || list.tracking || list.dragging || list.decelerating) {
+        [self removeFromSuperview];
+        return;
+    }
+    CGFloat oldOffset = list.contentOffset.y;
+    [_revealAnchor restore];
+    BOOL moving = fabs(list.contentOffset.y - oldOffset) >= 0.5 || BHTFeedIsAnimating(list);
+    _stableFrames = moving ? 0 : _stableFrames + 1;
+    if (_stableFrames >= 2 || CACurrentMediaTime() >= _deadline) [self removeFromSuperview];
+}
+
+- (void)didMoveToWindow {
+    [super didMoveToWindow];
+    if (!self.window) {
+        [_settleLink invalidate];
+        _settleLink = nil;
+        _revealAnchor = nil;
+    }
+}
 @end
 
 static os_log_t BHTTweetTimingLog(void) {
