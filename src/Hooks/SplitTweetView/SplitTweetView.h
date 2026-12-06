@@ -1,6 +1,7 @@
 #import "../HookHelpers.h"
+#import "SplitTweetTransition.h"
 
-static char BHTSplitTweetStateKey;
+extern char BHTSplitTweetStateKey;
 static const CGFloat BHTSplitTweetPrimaryWidthFraction = 0.55;
 
 BOOL BHTSplitTweetViewEnabled(void);

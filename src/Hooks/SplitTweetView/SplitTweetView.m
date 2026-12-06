@@ -1,5 +1,7 @@
 #import "SplitTweetView.h"
 
+char BHTSplitTweetStateKey;
+
 BOOL BHTSplitTweetViewEnabled(void) {
     return [BHTSettings boolForKey:@"ipad_split_view"];
 }

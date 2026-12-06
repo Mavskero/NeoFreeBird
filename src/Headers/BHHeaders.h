@@ -47,6 +47,8 @@
 @property (nonatomic, weak) UIViewController* home;
 @end
 
+@class BHTTweetScrollAnchor, BHTTweetOpenTrace;
+
 @interface BHTTenorURLProtocol : NSURLProtocol
 @end
 
@@ -57,6 +59,7 @@
 @property (nonatomic) BOOL detailVisible;
 @property (nonatomic) BOOL appeared;
 @property (nonatomic, strong) UIViewPropertyAnimator* columnAnimator;
+@property (nonatomic, strong) BHTTweetScrollAnchor* columnAnchor;
 - (instancetype)initWithContent:(UIViewController*)content detail:(UINavigationController*)detail;
 - (BOOL)hasRoomForDetail;
 - (void)finishColumnAnimation;
@@ -79,6 +82,9 @@
 @property (nonatomic) BOOL updateScheduled;
 @property (nonatomic) BOOL waitingForTransition;
 @property (nonatomic) BOOL nativeColumnTransitioning;
+@property (nonatomic, strong) BHTTweetScrollAnchor* pendingSelection;
+@property (nonatomic, strong) BHTTweetScrollAnchor* nativeScrollAnchor;
+@property (nonatomic, strong) BHTTweetOpenTrace* openTrace;
 - (BOOL)showConversation:(UIViewController*)controller
              fromPrimary:(UINavigationController*)primary;
 - (void)scheduleUpdate;

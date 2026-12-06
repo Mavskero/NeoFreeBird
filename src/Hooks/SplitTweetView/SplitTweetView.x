@@ -53,11 +53,13 @@
 - (void)setDetailVisible:(BOOL)visible animated:(BOOL)animated completion:(void (^)(void))completion {
     [self finishColumnAnimation];
     if (_detailVisible == visible) {
+        self.columnAnchor = nil;
         if (completion) completion();
         return;
     }
     [self loadViewIfNeeded];
     [self.view layoutIfNeeded];
+    self.columnAnchor = self.columnAnchor ?: [BHTTweetScrollAnchor anchorInView:self.content.view];
     BOOL animate = animated && self.appeared && self.view.window &&
                    !UIAccessibilityIsReduceMotionEnabled() && UIView.areAnimationsEnabled;
     BOOL forwardAppearance = self.appeared;
@@ -66,11 +68,6 @@
         if (forwardAppearance) {
             [self.detail beginAppearanceTransition:YES animated:animate];
         }
-        CGFloat width = CGRectGetWidth(self.view.bounds);
-        CGFloat divider = 1.0 / MAX(self.view.window.screen.scale, 1.0);
-        CGFloat detailWidth = width - divider - floor((width - divider) * BHTSplitTweetPrimaryWidthFraction);
-        self.detail.view.frame = CGRectMake(width, 0, detailWidth, CGRectGetHeight(self.view.bounds));
-        self.divider.frame = CGRectMake(width, 0, divider, CGRectGetHeight(self.view.bounds));
         [self.view addSubview:self.detail.view];
         [self.detail didMoveToParentViewController:self];
     } else {
@@ -79,24 +76,48 @@
             [self.detail beginAppearanceTransition:NO animated:animate];
         }
     }
-    _detailVisible = visible;
     self.divider.hidden = NO;
-    // Keep the actual detail controller attached until the closing animation ends
+    // Resize self-sizing rows atomically. An enclosing spring can animate both
+    // their old and new cells, briefly drawing the same tweet twice.
+    [UIView performWithoutAnimation:^{
+        if (visible) self->_detailVisible = YES;
+        [self.view setNeedsLayout];
+        [self.view layoutIfNeeded];
+        BHTLayoutTweetColumnChrome(self);
+        [self.columnAnchor restore];
+    }];
+    CGFloat travel = CGRectGetWidth(self.view.bounds) - CGRectGetMinX(self.divider.frame);
+    CGAffineTransform offscreen = CGAffineTransformMakeTranslation(travel, 0);
+    if (visible && animate) {
+        [UIView performWithoutAnimation:^{
+            self.detail.view.transform = offscreen;
+            self.divider.transform = offscreen;
+        }];
+    }
     __weak BHTSplitTweetHostController* weakSelf = self;
-    void (^layout)(void) = ^{
+    void (^slide)(void) = ^{
         BHTSplitTweetHostController* host = weakSelf;
-        [host.view setNeedsLayout];
-        [host.view layoutIfNeeded];
-        BHTLayoutTweetColumnChrome(host);
+        host.detail.view.transform = visible ? CGAffineTransformIdentity : offscreen;
+        host.divider.transform = visible ? CGAffineTransformIdentity : offscreen;
     };
     void (^finish)(UIViewAnimatingPosition) = ^(UIViewAnimatingPosition position) {
         BHTSplitTweetHostController* host = weakSelf;
         if (!host) return;
         host.columnAnimator = nil;
         if (!visible) {
-            [host.detail.view removeFromSuperview];
-            [host.detail removeFromParentViewController];
+            [UIView performWithoutAnimation:^{
+                host.detail.view.transform = CGAffineTransformIdentity;
+                host.divider.transform = CGAffineTransformIdentity;
+                host->_detailVisible = NO;
+                [host.detail.view removeFromSuperview];
+                [host.detail removeFromParentViewController];
+                [host.view setNeedsLayout];
+                [host.view layoutIfNeeded];
+                BHTLayoutTweetColumnChrome(host);
+            }];
         }
+        [host.columnAnchor restore];
+        host.columnAnchor = nil;
         host.divider.hidden = !visible;
         if (forwardAppearance) [host.detail endAppearanceTransition];
         if (completion) completion();
@@ -109,11 +130,11 @@
             initWithDuration:CATransaction.animationDuration
             timingParameters:timing];
         self.columnAnimator = animator;
-        [animator addAnimations:layout];
+        [animator addAnimations:slide];
         [animator addCompletion:finish];
         [animator startAnimation];
     } else {
-        layout();
+        slide();
         finish(UIViewAnimatingPositionEnd);
     }
 }
@@ -138,23 +159,21 @@
                                     withParentContainerSize:bounds.size];
     CGFloat leftWidth = contentSize.width;
     BOOL contentResized = !CGSizeEqualToSize(self.content.view.bounds.size, contentSize);
-    self.content.view.frame = CGRectMake(0, 0, leftWidth, bounds.size.height);
-    if (contentResized) {
-        [self.content.view setNeedsLayout];
-        [BHTTweetColumnAppView(self) setNeedsLayout];
-    }
-    if (self.detailVisible) {
-        self.divider.frame = CGRectMake(leftWidth, 0, dividerWidth, bounds.size.height);
-        self.detail.view.frame = CGRectMake(leftWidth + dividerWidth, 0,
-                                            bounds.size.width - leftWidth - dividerWidth, bounds.size.height);
-    } else if (self.detail.parentViewController == self) {
-        // Closing: slide the attached pane past the trailing edge.
-        CGRect frame = self.detail.view.frame;
-        frame.origin.x = bounds.size.width;
-        frame.size.height = bounds.size.height;
-        self.detail.view.frame = frame;
-        self.divider.frame = CGRectMake(bounds.size.width, 0, dividerWidth, bounds.size.height);
-    }
+    [UIView performWithoutAnimation:^{
+        self.content.view.frame = CGRectMake(0, 0, leftWidth, bounds.size.height);
+        if (contentResized) {
+            [self.content.view setNeedsLayout];
+            [BHTTweetColumnAppView(self) setNeedsLayout];
+        }
+        if (self.detailVisible) {
+            CGFloat detailWidth = bounds.size.width - leftWidth - dividerWidth;
+            self.divider.bounds = CGRectMake(0, 0, dividerWidth, bounds.size.height);
+            self.divider.center = CGPointMake(leftWidth + dividerWidth / 2.0, bounds.size.height / 2.0);
+            self.detail.view.bounds = CGRectMake(0, 0, detailWidth, bounds.size.height);
+            self.detail.view.center = CGPointMake(leftWidth + dividerWidth + detailWidth / 2.0, bounds.size.height / 2.0);
+        }
+        [self.columnAnchor restore];
+    }];
     [BHTTweetState(self) scheduleUpdate];
 }
 
@@ -171,6 +190,7 @@
 }
 
 - (void)viewWillDisappear:(BOOL)animated {
+    [BHTTweetState(self).openTrace cancel];
     [self finishColumnAnimation];
     [super viewWillDisappear:animated];
 }
@@ -232,7 +252,15 @@ BOOL NFBBackGestureReplacesSplitClose(void); // BackGesture.m
     if (self.glassHost) {
         [self.glassHost setDetailVisible:visible animated:animated completion:nil];
     } else {
-        [self.split setDisplayExtendedContent:visible animated:animated && !UIAccessibilityIsReduceMotionEnabled()];
+        BHTTweetScrollAnchor* anchor = self.nativeScrollAnchor ?: [BHTTweetScrollAnchor anchorInView:[self currentPrimary].viewIfLoaded];
+        self.nativeScrollAnchor = nil;
+        // X's legacy animator also animates the feed's row reflow.
+        [UIView performWithoutAnimation:^{
+            [self.split setDisplayExtendedContent:visible animated:NO];
+            [self.split.viewIfLoaded layoutIfNeeded];
+            [anchor restore];
+        }];
+        self.nativeColumnTransitioning = NO;
     }
 }
 
@@ -270,6 +298,9 @@ BOOL NFBBackGestureReplacesSplitClose(void); // BackGesture.m
 }
 
 - (void)clearDetailAnimated:(BOOL)animated {
+    [self.openTrace cancel];
+    self.openTrace = nil;
+    self.pendingSelection = nil;
     [self.glassHost finishColumnAnimation];
     [self restoreCloseItem];
     self.active = NO;
@@ -297,6 +328,7 @@ BOOL NFBBackGestureReplacesSplitClose(void); // BackGesture.m
 
 - (BOOL)showConversation:(UIViewController*)controller
              fromPrimary:(UINavigationController*)primary {
+    CFTimeInterval routeTime = CACurrentMediaTime();
     [self.glassHost finishColumnAnimation];
     if (self.updating || self.collapsed || !self.detail ||
         primary != [self currentPrimary] || ![self hasRoomForDetail] ||
@@ -307,6 +339,15 @@ BOOL NFBBackGestureReplacesSplitClose(void); // BackGesture.m
         return NO;
     }
 
+    BHTTweetScrollAnchor* anchor = self.pendingSelection;
+    self.pendingSelection = nil;
+    BOOL fromTap = anchor && routeTime - anchor.capturedAt < 1.0 &&
+                   [anchor.scrollView isDescendantOfView:primary.viewIfLoaded];
+    if (!fromTap) anchor = [BHTTweetScrollAnchor anchorInView:primary.viewIfLoaded];
+    [self.openTrace cancel];
+    self.openTrace = [[BHTTweetOpenTrace alloc] initWithTapTime:fromTap ? anchor.capturedAt : 0 routeTime:routeTime];
+    self.glassHost.columnAnchor = anchor;
+    self.nativeScrollAnchor = self.glassHost ? nil : anchor;
     self.updating = YES;
     [self restoreCloseItem];
     self.primary = primary;
@@ -319,6 +360,7 @@ BOOL NFBBackGestureReplacesSplitClose(void); // BackGesture.m
     [self setDetailVisible:YES animated:YES];
     [self installCloseItem];
     self.updating = NO;
+    [self.openTrace observeFirstFrameOfView:self.detail.view];
     return YES;
 }
 
@@ -574,7 +616,28 @@ BOOL NFBBackGestureReplacesSplitClose(void); // BackGesture.m
 
     %group BHTIPadTweetColumn
 
-    %hook T1AppSplitViewController
+    %hook UIApplication
+
+- (void)sendEvent:(UIEvent*)event {
+    if (event.type == UIEventTypeTouches && event.allTouches.count == 1 && BHTSplitTweetViewEnabled()) {
+        UITouch* touch = event.allTouches.anyObject;
+        if (touch.phase == UITouchPhaseEnded && touch.tapCount == 1) {
+            UIResponder* responder = touch.view;
+            while (responder && ![responder isKindOfClass:UIViewController.class])
+                responder = responder.nextResponder;
+            BHTSplitTweetState* state = BHTTweetStateForController((UIViewController*)responder);
+            UINavigationController* primary = [state currentPrimary];
+            if (primary && [touch.view isDescendantOfView:primary.viewIfLoaded]) {
+                state.pendingSelection = [BHTTweetScrollAnchor anchorForTouchedView:touch.view];
+            }
+        }
+    }
+    %orig;
+}
+
+%end
+
+%hook T1AppSplitViewController
 
 - (void)viewDidLayoutSubviews {
     %orig;
