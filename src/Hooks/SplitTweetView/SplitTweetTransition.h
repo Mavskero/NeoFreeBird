@@ -12,13 +12,13 @@ void BHTFlushSplitColumnView(UIView* rootView);
 - (void)restore;
 @end
 
-// An opaque copy of the last displayed wide column. Keep text and avatars
-// at their original scale while the viewport narrows around them.
+// Match visible rows across the two layouts and animate them with the divider.
 @interface BHTTweetColumnCover : UIView
 + (instancetype)captureContent:(UIView*)content inContainer:(UIView*)container anchor:(BHTTweetScrollAnchor*)anchor;
 + (void)dismissInContainer:(UIView*)container;
 - (void)revealWhenSettled:(BHTTweetScrollAnchor*)anchor;
-- (void)moveToContent:(UIView*)content anchor:(BHTTweetScrollAnchor*)anchor;
+- (void)prepareDestination:(UIView*)content anchor:(BHTTweetScrollAnchor*)anchor;
+- (void)animateToDestinationOverDuration:(NSTimeInterval)duration;
 @end
 
 @interface BHTTweetOpenTrace : NSObject

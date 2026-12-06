@@ -218,6 +218,13 @@ BOOL NFBBackGestureReplacesSplitClose(void) {
     MockStatusCell* cell = [tableView dequeueReusableCellWithIdentifier:@"status"];
     if (!cell) cell = [[MockStatusCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:@"status"];
     cell.bodyLabel.text = [self textForRow:indexPath.row];
+    if (indexPath.row == 20) {
+        NSMutableAttributedString* marked = [[NSMutableAttributedString alloc] initWithString:cell.bodyLabel.text];
+        // Track actual glyphs that wrap onto a lower line at the narrow width.
+        NSRange suffix = [cell.bodyLabel.text rangeOfString:@"42000" options:NSBackwardsSearch];
+        [marked addAttribute:NSForegroundColorAttributeName value:UIColor.greenColor range:suffix];
+        cell.bodyLabel.attributedText = marked;
+    }
     cell.avatar.backgroundColor = indexPath.row == 20 ? UIColor.magentaColor : UIColor.darkGrayColor;
     CGFloat width = self.cachedLayoutWidth > 0 ? self.cachedLayoutWidth : CGRectGetWidth(tableView.bounds);
     [cell applyMetricsWidth:width];
@@ -321,6 +328,14 @@ BOOL NFBBackGestureReplacesSplitClose(void) {
 @property (nonatomic) CGFloat originalAvatarX;
 @property (nonatomic) NSInteger markerY;
 @property (nonatomic) BOOL sawAvatarInTransit;
+@property (nonatomic) NSInteger wideWordY;
+@property (nonatomic) NSInteger midWordY;
+@property (nonatomic) NSInteger stoppedWordY;
+@property (nonatomic) NSInteger wideWordX;
+@property (nonatomic) NSInteger midWordX;
+@property (nonatomic, strong) NSData* stoppedPixels;
+@property (nonatomic) BOOL sampledStopped;
+@property (nonatomic, strong) NSMutableDictionary<NSString*, UIImage*>* images;
 @property (nonatomic) BOOL injectedLateLayout;
 @property (nonatomic) NSInteger exposedDuplicateFrames;
 @property (nonatomic, weak) UIView* duplicateHeader;
@@ -361,6 +376,7 @@ BOOL NFBBackGestureReplacesSplitClose(void) {
     objc_setAssociatedObject(self.host, &BHTSplitTweetStateKey, state, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     NSCAssert(BHTTweetState(self.host) == state, @"State key must be shared across compilation units");
     self.results = [NSMutableArray array];
+    self.images = [NSMutableDictionary dictionary];
     self.clicked = [NSIndexPath indexPathForRow:20 inSection:0];
     self.window = [[UIWindow alloc] initWithWindowScene:(UIWindowScene*)scene];
     self.window.backgroundColor = UIColor.systemBackgroundColor;
@@ -423,19 +439,61 @@ BOOL NFBBackGestureReplacesSplitClose(void) {
     CGContextRelease(context);
     CGColorSpaceRelease(space);
     const uint8_t* bytes = pixels.bytes;
-    NSInteger first = -1, last = -1;
+    NSInteger first = -1, last = -1, left = (NSInteger)width, wordY = -1, wordX = (NSInteger)width;
     for (size_t y = 0; y < height; ++y) {
         size_t colored = 0;
         for (size_t x = 0; x < width / 2; ++x) {
             const uint8_t* p = bytes + 4 * (y * width + x);
-            if (p[0] > 220 && p[1] < 45 && p[2] > 220) ++colored;
+            if (p[0] > 220 && p[1] < 45 && p[2] > 220) {
+                ++colored;
+                left = MIN(left, (NSInteger)x);
+            }
+            if (p[0] < 65 && p[1] > 190 && p[2] < 65) {
+                if (wordY < 0) wordY = (NSInteger)y;
+                wordX = MIN(wordX, (NSInteger)x);
+            }
         }
         if (colored >= 16) {
             if (first < 0) first = (NSInteger)y;
             last = (NSInteger)y;
         }
     }
-    if ([stage isEqualToString:@"before.png"]) self.markerY = first;
+    if ([stage isEqualToString:@"before.png"]) {
+        self.markerY = first;
+        self.wideWordY = wordY;
+        self.wideWordX = wordX;
+    } else if ([stage isEqualToString:@"mid_open.png"]) {
+        self.midWordY = wordY;
+        self.midWordX = wordX;
+        self.sawAvatarInTransit = left < self.originalAvatarX - 1 && left > [self avatarX] + 1;
+    } else if ([stage isEqualToString:@"stopped.png"]) {
+        self.stoppedWordY = wordY;
+        self.stoppedPixels = pixels;
+    } else if ([stage isEqualToString:@"open.png"]) {
+        [self record:@"wrapped_text_moves_during_detail_slide"
+              passed:self.wideWordY >= 0 && self.midWordY > self.wideWordY + 1 && self.midWordY < wordY - 1
+               extra:@{@"wide": @(self.wideWordY), @"in_motion": @(self.midWordY), @"narrow": @(wordY)}];
+        [self record:@"wrapped_word_travels_between_horizontal_endpoints"
+              passed:self.midWordX > MIN(self.wideWordX, wordX) && self.midWordX < MAX(self.wideWordX, wordX)
+               extra:@{@"wide": @(self.wideWordX), @"in_motion": @(self.midWordX), @"narrow": @(wordX)}];
+        const uint8_t* stopped = self.stoppedPixels.bytes;
+        size_t feedWidth = MIN(width, (size_t)CGRectGetWidth(self.host.content.view.bounds));
+        size_t changed = 0;
+        if (stopped && self.stoppedPixels.length == pixels.length) {
+            for (size_t y = 0; y < height; y++) {
+                for (size_t x = 0; x < feedWidth; x++) {
+                    size_t i = 4 * (y * width + x);
+                    if (abs(bytes[i] - stopped[i]) > 12 || abs(bytes[i+1] - stopped[i+1]) > 12 ||
+                        abs(bytes[i+2] - stopped[i+2]) > 12) changed++;
+                }
+            }
+        } else changed = feedWidth * height;
+        [self record:@"no_second_reflow_at_handoff" passed:changed <= feedWidth * height / 1000
+               extra:@{@"changed_pixels": @(changed)}];
+        [self record:@"text_at_final_position_before_live_handoff"
+              passed:self.sampledStopped && wordY >= 0 && labs(self.stoppedWordY - wordY) <= 1
+               extra:@{@"stopped": @(self.stoppedWordY), @"live": @(wordY)}];
+    }
     [self record:[@"visible_avatar_" stringByAppendingString:stage]
           passed:first >= 0 && labs(first - self.markerY) <= 1 && labs(last - first + 1 - 36) <= 1
            extra:@{@"top": @(first), @"bottom": @(last)}];
@@ -449,8 +507,7 @@ BOOL NFBBackGestureReplacesSplitClose(void) {
         [self.window drawViewHierarchyInRect:self.window.bounds afterScreenUpdates:NO];
     }];
     [self checkVisibleAvatar:image.CGImage stage:name];
-    NSString* documents = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
-    [UIImagePNGRepresentation(image) writeToFile:[documents stringByAppendingPathComponent:name] atomically:YES];
+    self.images[name] = image;
 }
 
 - (void)prepareNativeSplit {
@@ -545,14 +602,7 @@ BOOL NFBBackGestureReplacesSplitClose(void) {
     } else if (self.phase == 2) {
         [self inspectActiveFeedForStaleState];
         BHTTweetColumnCover* cover = [self cover];
-        if (cover) {
-            CALayer* surface = cover.subviews.firstObject.layer.presentationLayer;
-            CALayer* window = self.window.layer.presentationLayer;
-            if (surface && window) {
-                CGFloat x = [surface convertPoint:CGPointMake(self.originalAvatarX, self.originalY) toLayer:window].x;
-                self.sawAvatarInTransit |= x < self.originalAvatarX - 1 && x > [self avatarX] + 1;
-            }
-        } else {
+        if (!cover) {
             self.maxOpenDrift = MAX(self.maxOpenDrift, fabs([self rowY] - self.originalY));
         }
         // A late app update can draw an extra header and move the entire post
@@ -584,9 +634,24 @@ BOOL NFBBackGestureReplacesSplitClose(void) {
             CGFloat overshoot = restingDetailX - CGRectGetMinX(layer.frame);
             if (overshoot > self.maxDetailOvershoot) self.maxDetailOvershoot = overshoot;
         }
-        if (!self.midScreenshotTaken && self.frames == 4) {
+        // Hold the production animator at a known intermediate position for the
+        // pixel readback. Screen capture itself can take several display frames.
+        BOOL sampleMidpoint = [NSProcessInfo.processInfo.arguments containsObject:@"-sample-midpoint"];
+        if (sampleMidpoint && self.frames == 1) {
+            [self.host.columnAnimator pauseAnimation];
+            self.host.columnAnimator.fractionComplete = 0.55;
+        }
+        CGFloat remaining = layer ? CGRectGetMinX(layer.frame) - restingDetailX : 0;
+        CGFloat travel = CGRectGetWidth(self.host.view.bounds) - restingDetailX;
+        BOOL sample = sampleMidpoint ? self.frames == 4 : remaining < travel * 0.72 && remaining > travel * 0.15;
+        if (!self.midScreenshotTaken && sample) {
             self.midScreenshotTaken = YES;
             [self screenshot:@"mid_open.png"];
+            if (sampleMidpoint) [self.host.columnAnimator continueAnimationWithTimingParameters:nil durationFactor:1];
+        }
+        if (!self.sampledStopped && cover && !self.host.columnAnimator) {
+            self.sampledStopped = YES;
+            [self screenshot:@"stopped.png"];
         }
         if (!self.host.columnAnimator && !self.cover) {
             [self record:@"avatar_passes_between_wide_and_narrow_positions"
@@ -674,6 +739,9 @@ BOOL NFBBackGestureReplacesSplitClose(void) {
         };
         NSData* data = [NSJSONSerialization dataWithJSONObject:report options:NSJSONWritingPrettyPrinted error:nil];
         NSString* documents = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
+        for (NSString* name in self.images) {
+            [UIImagePNGRepresentation(self.images[name]) writeToFile:[documents stringByAppendingPathComponent:name] atomically:YES];
+        }
         [data writeToFile:[documents stringByAppendingPathComponent:@"results.json"] atomically:YES];
         NSLog(@"SPLIT_TEST_RESULTS %@", [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding]);
         exit(passed ? 0 : 1);

@@ -253,7 +253,7 @@ void BHTFlushSplitColumnView(UIView* rootView) {
 
 // Some feeds center the entire cell, others center only the status view inside it.
 static UIView* BHTFirstVisibleLandmark(UIView* view, Class kind) {
-    if (view.hidden || view.alpha < 0.01) return nil;
+    if (!kind || view.hidden || view.alpha < 0.01) return nil;
     if ([view isKindOfClass:kind] && !CGRectIsEmpty(view.bounds)) return view;
     for (UIView* child in view.subviews) {
         UIView* landmark = BHTFirstVisibleLandmark(child, kind);
@@ -291,8 +291,197 @@ static BOOL BHTFeedIsAnimating(UIView* view) {
     return NO;
 }
 
+// Render each endpoint once. All visible bands share the same two images.
+static UIImage* BHTColumnImage(UIView* content, UIColor* background, BOOL updated) {
+    UIGraphicsImageRendererFormat* format = [UIGraphicsImageRendererFormat preferredFormat];
+    format.scale = content.window.screen.scale;
+    format.opaque = YES;
+    format.preferredRange = UIGraphicsImageRendererFormatRangeStandard;
+    UIGraphicsImageRenderer* renderer = [[UIGraphicsImageRenderer alloc] initWithSize:content.bounds.size format:format];
+    return [renderer imageWithActions:^(UIGraphicsImageRendererContext* context) {
+        CGRect rect = (CGRect){CGPointZero, content.bounds.size};
+        [background setFill];
+        UIRectFill(rect);
+        // A no-animation transaction can still have the old compositor surface.
+        BOOL pendingLayout = updated && (!UIView.areAnimationsEnabled || CATransaction.disableActions);
+        if (pendingLayout || ![content drawViewHierarchyInRect:rect afterScreenUpdates:updated]) {
+            [background setFill];
+            UIRectFill(rect);
+            [content.layer renderInContext:context.CGContext];
+        }
+    }];
+}
+
+// X and UIKit expose the attributed content through different accessors.
+@protocol BHTColumnText <NSObject>
+- (id<BHTColumnText>)textModel;
+- (NSAttributedString*)attributedString;
+@end
+
+// Match the trailing line by its text end. A word moving to a new line can
+// have a very different horizontal displacement from the avatar in the same row.
+static CGPoint BHTTrailingLine(UIView* body, UIView* content) {
+    UILabel* label = [body isKindOfClass:UILabel.class] ? (UILabel*)body : nil;
+    NSAttributedString* text = label.attributedText;
+    UIView* textView = label;
+    if (!label) {
+        textView = BHTFirstVisibleLandmark(body, NSClassFromString(@"TFNAttributedTextView"));
+        id<BHTColumnText> source = (id)textView;
+        id<BHTColumnText> model = [source respondsToSelector:@selector(textModel)] ? source.textModel : nil;
+        if ([model respondsToSelector:@selector(attributedString)]) text = model.attributedString;
+    }
+    if (!text && label.text) text = [[NSAttributedString alloc] initWithString:label.text];
+    if (![text isKindOfClass:NSAttributedString.class] || !text.length) return CGPointMake(NAN, NAN);
+    NSTextStorage* storage = [[NSTextStorage alloc] initWithAttributedString:text];
+    if (label) {
+        [text enumerateAttribute:NSFontAttributeName inRange:NSMakeRange(0, text.length) options:0
+                      usingBlock:^(UIFont* font, NSRange range, BOOL* stop) {
+            if (!font) [storage addAttribute:NSFontAttributeName value:label.font range:range];
+        }];
+    }
+    NSLayoutManager* layout = [NSLayoutManager new];
+    [storage addLayoutManager:layout];
+    CGRect bounds = textView.bounds;
+    if (label) bounds = [label textRectForBounds:bounds limitedToNumberOfLines:label.numberOfLines];
+    NSTextContainer* container = [[NSTextContainer alloc] initWithSize:CGSizeMake(CGRectGetWidth(bounds), CGRectGetHeight(bounds) + 1)];
+    container.lineFragmentPadding = 0;
+    container.maximumNumberOfLines = label.numberOfLines;
+    if (label) container.lineBreakMode = label.lineBreakMode;
+    [layout addTextContainer:container];
+    NSRange visible = [layout glyphRangeForTextContainer:container];
+    if (!visible.length) return CGPointMake(NAN, NAN);
+    NSRange lastLine;
+    CGRect last = [layout lineFragmentUsedRectForGlyphAtIndex:NSMaxRange(visible) - 1 effectiveRange:&lastLine];
+    if (!lastLine.location || CGRectIsEmpty(last) || NSMaxRange(visible) != layout.numberOfGlyphs ||
+        fabs(CGRectGetMaxY(last) - CGRectGetHeight(bounds)) > CGRectGetHeight(last) * 0.5) {
+        return CGPointMake(NAN, NAN);
+    }
+    CGPoint end = CGPointMake(CGRectGetMinX(bounds) + CGRectGetMaxX(last), CGRectGetMinY(bounds) + CGRectGetMinY(last));
+    return [textView convertPoint:end toView:content];
+}
+
+static NSDictionary<NSIndexPath*, NSValue*>* BHTReflowStops(UIScrollView* list, UIView* content) {
+    NSMutableDictionary* tops = [NSMutableDictionary dictionary];
+    NSArray* cells = nil;
+    if ([list isKindOfClass:UITableView.class]) cells = ((UITableView*)list).visibleCells;
+    if ([list isKindOfClass:UICollectionView.class]) cells = ((UICollectionView*)list).visibleCells;
+    for (UIView* cell in cells) {
+        NSIndexPath* path = [list isKindOfClass:UITableView.class]
+            ? [(UITableView*)list indexPathForCell:(UITableViewCell*)cell]
+            : [(UICollectionView*)list indexPathForCell:(UICollectionViewCell*)cell];
+        if (!path) continue;
+        CGRect row = [cell convertRect:cell.bounds toView:content];
+        CGFloat origin = CGRectGetMinY(content.bounds);
+        tops[[path indexPathByAddingIndex:0]] = [NSValue valueWithCGPoint:CGPointMake(NAN, CGRectGetMinY(row) - origin)];
+        // The text block may grow even when the tapped row's top stays fixed.
+        // Its trailing lines, media and footer should travel to the new baseline.
+        UIView* body = BHTFirstVisibleLandmark(cell, NSClassFromString(@"T1StatusBodyTextView"));
+        body = body ?: BHTFirstVisibleLandmark(cell, NSClassFromString(@"TFNAttributedTextView"));
+        body = body ?: BHTFirstVisibleLandmark(cell, UILabel.class);
+        if (body) {
+            CGRect textRect = [body convertRect:body.bounds toView:content];
+            CGFloat bottom = CGRectGetMaxY(textRect);
+            CGPoint tail = (bottom <= CGRectGetMaxY(content.bounds)) ? BHTTrailingLine(body, content) : CGPointMake(NAN, NAN);
+            UIView* avatar = BHTFirstVisibleLandmark(cell, NSClassFromString(@"TFNAvatarImageView"));
+            CGFloat headerBottom = avatar ? CGRectGetMaxY([avatar convertRect:avatar.bounds toView:content]) : CGRectGetMinY(row);
+            if (tail.y >= headerBottom && tail.y > CGRectGetMinY(textRect) && tail.y < bottom) {
+                CGFloat lineHeight = bottom - tail.y;
+                CGFloat textTop = CGRectGetMinY(textRect);
+                CGFloat firstFreeLine = textTop + MAX(0, ceil((headerBottom - textTop) / lineHeight)) * lineHeight;
+                if (firstFreeLine > CGRectGetMinY(row) && firstFreeLine < tail.y) {
+                    tops[[path indexPathByAddingIndex:1]] = [NSValue valueWithCGPoint:CGPointMake(NAN, firstFreeLine - origin)];
+                }
+                tail.y -= origin;
+                tops[[path indexPathByAddingIndex:2]] = [NSValue valueWithCGPoint:tail];
+            }
+            if (bottom > CGRectGetMinY(row) && bottom < CGRectGetMaxY(row)) {
+                tops[[path indexPathByAddingIndex:3]] = [NSValue valueWithCGPoint:CGPointMake(NAN, bottom - origin)];
+            }
+        }
+    }
+    return tops;
+}
+
+static UIView* BHTImageBand(UIImage* image, CGRect frame) {
+    UIView* pixels = [[UIView alloc] initWithFrame:(CGRect){CGPointZero, frame.size}];
+    pixels.layer.contents = (__bridge id)image.CGImage;
+    pixels.layer.contentsScale = image.scale;
+    pixels.layer.contentsRect = CGRectMake(0, frame.origin.y / image.size.height, 1, frame.size.height / image.size.height);
+    return pixels;
+}
+
+static void BHTExtendBandMargin(UIView* view, UIImage* image, CGRect rect) {
+    view.layer.contents = (__bridge id)image.CGImage;
+    view.layer.contentsRect = CGRectMake(0, rect.origin.y / image.size.height,
+                                         1.0 / CGImageGetWidth(image.CGImage), rect.size.height / image.size.height);
+}
+
+@interface BHTTweetReflowBand : UIView
+- (instancetype)initWithWide:(UIImage*)wide rect:(CGRect)start narrow:(UIImage*)narrow rect:(CGRect)end shift:(CGFloat)shift fitText:(BOOL)fitText;
+- (void)moveToDestinationOverDuration:(NSTimeInterval)duration;
+@end
+
+@implementation BHTTweetReflowBand {
+    CGRect _destination;
+    CGFloat _shift;
+    BOOL _fitText;
+    UIView* _wideSurface;
+    UIView* _widePixels;
+    UIView* _narrowPixels;
+}
+
+- (instancetype)initWithWide:(UIImage*)wide rect:(CGRect)start narrow:(UIImage*)narrow rect:(CGRect)end shift:(CGFloat)shift fitText:(BOOL)fitText {
+    self = [super initWithFrame:start];
+    if (self) {
+        _destination = end;
+        _shift = shift;
+        _fitText = fitText;
+        self.clipsToBounds = YES;
+        BHTExtendBandMargin(self, narrow, end);
+        _narrowPixels = BHTImageBand(narrow, end);
+        if (fitText) _narrowPixels.frame = CGRectMake(0, 0, end.size.width, start.size.height);
+        _narrowPixels.transform = CGAffineTransformMakeTranslation(-shift, 0);
+        [self addSubview:_narrowPixels];
+
+        _wideSurface = [[UIView alloc] initWithFrame:self.bounds];
+        _wideSurface.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+        BHTExtendBandMargin(_wideSurface, wide, start);
+        _widePixels = BHTImageBand(wide, start);
+        [_wideSurface addSubview:_widePixels];
+        [self addSubview:_wideSurface];
+    }
+    return self;
+}
+
+- (void)moveToDestinationOverDuration:(NSTimeInterval)duration {
+    self.frame = _destination;
+    _widePixels.transform = CGAffineTransformMakeTranslation(_shift, 0);
+    _narrowPixels.transform = CGAffineTransformIdentity;
+    if (_fitText) {
+        // Keep the complete interior paragraph between the header and the
+        // moving last line; cropping at its animated bottom would bisect glyphs.
+        _widePixels.bounds = CGRectMake(0, 0, _widePixels.bounds.size.width, _destination.size.height);
+        _widePixels.center = CGPointMake(_widePixels.bounds.size.width / 2, _destination.size.height / 2);
+        _narrowPixels.frame = (CGRect){CGPointZero, _destination.size};
+    }
+    BHTPerformWithoutAnimation(^{ self->_wideSurface.alpha = 0; });
+    if (duration > 0) {
+        // Change line breaks once, early in the same render-server animation.
+        // Both layouts keep moving through the switch. Only one can be visible.
+        CAKeyframeAnimation* wrap = [CAKeyframeAnimation animationWithKeyPath:@"opacity"];
+        wrap.calculationMode = kCAAnimationDiscrete;
+        wrap.values = @[@1, @0, @0];
+        wrap.keyTimes = @[@0, @0.14, @1];
+        wrap.duration = duration;
+        [_wideSurface.layer addAnimation:wrap forKey:@"BHTWrap"];
+    }
+}
+@end
+
 @implementation BHTTweetColumnCover {
-    UIView* _snapshot;
+    UIImage* _wide;
+    NSDictionary<NSIndexPath*, NSValue*>* _wideStops;
+    CGRect _destination;
     Class _landmarkClass;
     CGFloat _initialX;
     BHTTweetScrollAnchor* _revealAnchor;
@@ -303,18 +492,16 @@ static BOOL BHTFeedIsAnimating(UIView* view) {
 
 + (instancetype)captureContent:(UIView*)content inContainer:(UIView*)container anchor:(BHTTweetScrollAnchor*)anchor {
     if (!content.window || content.window != container.window || CGRectIsEmpty(content.bounds)) return nil;
-    UIView* snapshot = [content snapshotViewAfterScreenUpdates:NO];
-    if (!snapshot) return nil;
     BHTTweetColumnCover* cover = [[self alloc] initWithFrame:[content convertRect:content.bounds toView:container]];
     cover.clipsToBounds = YES;
     cover.userInteractionEnabled = NO;
     cover.accessibilityElementsHidden = YES;
     UIColor* background = anchor.scrollView.backgroundColor ?: content.backgroundColor;
     cover.backgroundColor = background && CGColorGetAlpha(background.CGColor) == 1 ? background : UIColor.systemBackgroundColor;
-    cover->_snapshot = snapshot;
-    snapshot.frame = cover.bounds;
-    snapshot.autoresizingMask = UIViewAutoresizingNone;
-    [cover addSubview:snapshot];
+    cover->_wide = BHTColumnImage(content, cover.backgroundColor, NO);
+    UIImageView* initial = [[UIImageView alloc] initWithImage:cover->_wide];
+    [cover addSubview:initial];
+    cover->_wideStops = BHTReflowStops(anchor.scrollView, content);
     UIView* cell = [anchor currentCell];
     UIView* landmark = nil;
     for (NSString* name in @[@"TFNAvatarImageView", @"T1StandardStatusView", @"UILabel"]) {
@@ -329,15 +516,61 @@ static BOOL BHTFeedIsAnimating(UIView* view) {
     return cover;
 }
 
-- (void)moveToContent:(UIView*)content anchor:(BHTTweetScrollAnchor*)anchor {
+- (void)prepareDestination:(UIView*)content anchor:(BHTTweetScrollAnchor*)anchor {
+    _destination = [content convertRect:content.bounds toView:self.superview];
+    if (CGRectIsEmpty(_destination)) {
+        [self removeFromSuperview];
+        return;
+    }
+    UIImage* narrow = BHTColumnImage(content, self.backgroundColor, YES);
+    NSDictionary* narrowStops = BHTReflowStops(anchor.scrollView, content);
     UIView* cell = [anchor currentCell];
     UIView* landmark = _landmarkClass ? BHTFirstVisibleLandmark(cell, _landmarkClass) : cell;
-    CGFloat dx = 0;
-    if (landmark && isfinite(_initialX)) {
-        dx = CGRectGetMinX([landmark convertRect:landmark.bounds toView:content]) - _initialX;
+    CGFloat shift = landmark && isfinite(_initialX)
+        ? CGRectGetMinX([landmark convertRect:landmark.bounds toView:content]) - _initialX : 0;
+    [self.subviews.firstObject removeFromSuperview];
+    CGFloat wideTop = 0, narrowTop = 0, bandShift = shift;
+    NSArray* paths = [_wideStops.allKeys sortedArrayUsingSelector:@selector(compare:)];
+    // Joining only boundaries visible in both layouts also covers partial rows,
+    // entering/leaving rows and non-list chrome without leaving holes.
+    NSIndexPath* textEnd = nil;
+    for (NSUInteger i = 0; i <= paths.count; ++i) {
+        CGFloat wideEnd = _wide.size.height, narrowEnd = narrow.size.height;
+        CGFloat nextShift = shift;
+        NSIndexPath* path = i < paths.count ? paths[i] : nil;
+        if (path) {
+            if (!narrowStops[path]) continue;
+            CGPoint from = _wideStops[path].CGPointValue;
+            CGPoint to = [narrowStops[path] CGPointValue];
+            if (isfinite(from.x) && isfinite(to.x)) nextShift = to.x - from.x;
+            wideEnd = round(from.y * _wide.scale) / _wide.scale;
+            narrowEnd = round(to.y * narrow.scale) / narrow.scale;
+            if (wideEnd <= wideTop || narrowEnd <= narrowTop ||
+                wideEnd >= _wide.size.height || narrowEnd >= narrow.size.height) continue;
+        }
+        CGRect start = CGRectMake(0, wideTop, _wide.size.width, wideEnd - wideTop);
+        CGRect end = CGRectMake(0, narrowTop, narrow.size.width, narrowEnd - narrowTop);
+        BHTTweetReflowBand* band = [[BHTTweetReflowBand alloc] initWithWide:_wide rect:start narrow:narrow rect:end shift:bandShift fitText:[textEnd isEqual:path]];
+        [self addSubview:band];
+        textEnd = nil;
+        if (path && [path indexAtPosition:path.length - 1] == 1) {
+            textEnd = [[path indexPathByRemovingLastIndex] indexPathByAddingIndex:2];
+        }
+        bandShift = nextShift;
+        wideTop = wideEnd;
+        narrowTop = narrowEnd;
     }
-    self.frame = [content convertRect:content.bounds toView:self.superview];
-    _snapshot.transform = CGAffineTransformMakeTranslation(dx, 0);
+    _wide = nil;
+    _wideStops = nil;
+    _revealAnchor = anchor;
+    _settleLink = [CADisplayLink displayLinkWithTarget:self selector:@selector(checkLayout:)];
+    [_settleLink addToRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes];
+}
+
+- (void)animateToDestinationOverDuration:(NSTimeInterval)duration {
+    if (!self.superview) return;
+    self.frame = _destination;
+    for (BHTTweetReflowBand* band in self.subviews) [band moveToDestinationOverDuration:duration];
 }
 
 + (void)dismissInContainer:(UIView*)container {
@@ -351,20 +584,20 @@ static BOOL BHTFeedIsAnimating(UIView* view) {
         [self removeFromSuperview];
         return;
     }
-    _revealAnchor = anchor;
     _deadline = CACurrentMediaTime() + 0.35;
-    _settleLink = [CADisplayLink displayLinkWithTarget:self selector:@selector(checkLayout:)];
-    [_settleLink addToRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes];
+    if (!_settleLink) [self removeFromSuperview];
 }
 
 - (void)checkLayout:(CADisplayLink*)link {
     UIScrollView* list = _revealAnchor.scrollView;
+    if (!list && !_deadline) return;
     if (!list || list.window != self.window || list.tracking || list.dragging || list.decelerating) {
         [self removeFromSuperview];
         return;
     }
     CGFloat oldOffset = list.contentOffset.y;
     [_revealAnchor restore];
+    if (!_deadline) return; // Keep the live feed anchored during the slide as well.
     BOOL moving = fabs(list.contentOffset.y - oldOffset) >= 0.5 || BHTFeedIsAnimating(list);
     _stableFrames = moving ? 0 : _stableFrames + 1;
     if (_stableFrames >= 2 || CACurrentMediaTime() >= _deadline) [self removeFromSuperview];

@@ -1,5 +1,7 @@
 #import "SplitTweetView.h"
 
+static const NSTimeInterval BHTColumnDuration = 0.24;
+
 @protocol BHTSplitAppNavigation <NSObject>
 - (id)appNavigation;
 - (UIViewController*)currentPanelNavigationController;
@@ -123,10 +125,11 @@
             self.divider.transform = offscreen;
         });
     }
+    [cover prepareDestination:self.content.view anchor:self.columnAnchor];
     __weak BHTSplitTweetHostController* weakSelf = self;
     void (^slide)(void) = ^{
         BHTSplitTweetHostController* host = weakSelf;
-        [cover moveToContent:host.content.view anchor:host.columnAnchor];
+        [cover animateToDestinationOverDuration:animate ? BHTColumnDuration : 0];
         host.detail.view.transform = visible ? CGAffineTransformIdentity : offscreen;
         host.divider.transform = visible ? CGAffineTransformIdentity : offscreen;
     };
@@ -151,7 +154,6 @@
             host.flushingLayout = NO;
         } else {
             BHTPerformWithoutAnimation(^{
-                if (cover) BHTFlushSplitColumnView(host.content.view);
                 [host.columnAnchor restore];
                 [cover revealWhenSettled:host.columnAnchor];
             });
@@ -164,7 +166,7 @@
     };
     if (animate) {
         UIViewPropertyAnimator* animator = [[UIViewPropertyAnimator alloc]
-            initWithDuration:0.24 curve:UIViewAnimationCurveEaseOut animations:nil];
+            initWithDuration:BHTColumnDuration curve:UIViewAnimationCurveEaseOut animations:nil];
         self.columnAnimator = animator;
         [animator addAnimations:slide];
         [animator addCompletion:finish];
@@ -329,20 +331,20 @@ BOOL NFBBackGestureReplacesSplitClose(void); // BackGesture.m
         self.nativeColumnTransitioning = NO;
         if (cover && CGRectGetWidth(cover.bounds) > CGRectGetWidth(content.bounds) + 1) {
             [self.split.view addSubview:cover];
+            [cover prepareDestination:content anchor:anchor];
             if (UIAccessibilityIsReduceMotionEnabled() || !UIView.areAnimationsEnabled) {
-                BHTPerformWithoutAnimation(^{ [cover moveToContent:content anchor:anchor]; });
+                BHTPerformWithoutAnimation(^{ [cover animateToDestinationOverDuration:0]; });
                 [cover revealWhenSettled:anchor];
                 return;
             }
             UIViewPropertyAnimator* animator = [[UIViewPropertyAnimator alloc]
-                initWithDuration:0.24 curve:UIViewAnimationCurveEaseOut animations:^{
-                    [cover moveToContent:content anchor:anchor];
+                initWithDuration:BHTColumnDuration curve:UIViewAnimationCurveEaseOut animations:^{
+                    [cover animateToDestinationOverDuration:BHTColumnDuration];
                 }];
             self.nativeOpenAnimator = animator;
             __weak BHTSplitTweetState* weakSelf = self;
             [animator addCompletion:^(UIViewAnimatingPosition position) {
                 BHTPerformWithoutAnimation(^{
-                    BHTFlushSplitColumnView(content);
                     [anchor restore];
                     [cover revealWhenSettled:anchor];
                 });
