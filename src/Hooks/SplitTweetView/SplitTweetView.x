@@ -29,6 +29,7 @@
     [super viewDidLoad];
     [self addChildViewController:self.content];
     self.content.view.frame = self.view.bounds;
+    self.content.view.clipsToBounds = YES;
     [self.view addSubview:self.content.view];
     [self.content didMoveToParentViewController:self];
     self.divider = [UIView new];
@@ -53,13 +54,25 @@
 - (void)setDetailVisible:(BOOL)visible animated:(BOOL)animated completion:(void (^)(void))completion {
     [self finishColumnAnimation];
     if (_detailVisible == visible) {
+        if (visible && self.columnAnchor) {
+            self.lastOpenedAnchor = self.columnAnchor;
+        } else if (!visible) {
+            self.lastOpenedAnchor = nil;
+        }
         self.columnAnchor = nil;
         if (completion) completion();
         return;
     }
     [self loadViewIfNeeded];
     [self.view layoutIfNeeded];
-    self.columnAnchor = self.columnAnchor ?: [BHTTweetScrollAnchor anchorInView:self.content.view];
+    if (visible) {
+        self.columnAnchor = self.columnAnchor ?: [BHTTweetScrollAnchor anchorInView:self.content.view];
+        self.lastOpenedAnchor = self.columnAnchor;
+    } else {
+        self.columnAnchor = self.columnAnchor ?: [self.lastOpenedAnchor refreshedAnchor] ?
+                                                                                         : [BHTTweetScrollAnchor anchorInView:self.content.view];
+        self.lastOpenedAnchor = nil;
+    }
     BOOL animate = animated && self.appeared && self.view.window &&
                    !UIAccessibilityIsReduceMotionEnabled() && UIView.areAnimationsEnabled;
     BOOL forwardAppearance = self.appeared;
@@ -77,22 +90,32 @@
         }
     }
     self.divider.hidden = NO;
-    // Resize self-sizing rows atomically. An enclosing spring can animate both
-    // their old and new cells, briefly drawing the same tweet twice.
-    [UIView performWithoutAnimation:^{
-        if (visible) self->_detailVisible = YES;
+    // Resize self-sizing rows, deferred pager layouts, and TFNDataViewController
+    // reloads atomically with Core Animation actions disabled, so the left column
+    // never draws stale row heights or implicit layer trails while detail slides in.
+    self.flushingLayout = YES;
+    BHTPerformWithoutAnimation(^{
+        if (visible) {
+            self->_detailVisible = YES;
+            self.content.view.clipsToBounds = YES;
+            self.detail.view.clipsToBounds = YES;
+            [self.view bringSubviewToFront:self.divider];
+        }
         [self.view setNeedsLayout];
         [self.view layoutIfNeeded];
         BHTLayoutTweetColumnChrome(self);
+        BHTFlushSplitColumnView(self.content.view);
+        if (visible) BHTFlushSplitColumnView(self.detail.viewIfLoaded);
         [self.columnAnchor restore];
-    }];
+    });
+    self.flushingLayout = NO;
     CGFloat travel = CGRectGetWidth(self.view.bounds) - CGRectGetMinX(self.divider.frame);
     CGAffineTransform offscreen = CGAffineTransformMakeTranslation(travel, 0);
     if (visible && animate) {
-        [UIView performWithoutAnimation:^{
+        BHTPerformWithoutAnimation(^{
             self.detail.view.transform = offscreen;
             self.divider.transform = offscreen;
-        }];
+        });
     }
     __weak BHTSplitTweetHostController* weakSelf = self;
     void (^slide)(void) = ^{
@@ -105,7 +128,8 @@
         if (!host) return;
         host.columnAnimator = nil;
         if (!visible) {
-            [UIView performWithoutAnimation:^{
+            host.flushingLayout = YES;
+            BHTPerformWithoutAnimation(^{
                 host.detail.view.transform = CGAffineTransformIdentity;
                 host.divider.transform = CGAffineTransformIdentity;
                 host->_detailVisible = NO;
@@ -114,9 +138,15 @@
                 [host.view setNeedsLayout];
                 [host.view layoutIfNeeded];
                 BHTLayoutTweetColumnChrome(host);
-            }];
+                BHTFlushSplitColumnView(host.content.view);
+                [host.columnAnchor restore];
+            });
+            host.flushingLayout = NO;
+        } else {
+            BHTPerformWithoutAnimation(^{
+                [host.columnAnchor restore];
+            });
         }
-        [host.columnAnchor restore];
         host.columnAnchor = nil;
         host.divider.hidden = !visible;
         if (forwardAppearance) [host.detail endAppearanceTransition];
@@ -124,8 +154,9 @@
         [BHTTweetState(host) scheduleUpdate];
     };
     if (animate) {
-        // Match T1AppSplitViewController's spring branch (damping ratio 0.75).
-        UISpringTimingParameters* timing = [[UISpringTimingParameters alloc] initWithDampingRatio:0.75];
+        // Critically damped spring avoids overshooting into the left column or
+        // pulling away from the trailing edge while sliding in.
+        UISpringTimingParameters* timing = [[UISpringTimingParameters alloc] initWithDampingRatio:1.0];
         UIViewPropertyAnimator* animator = [[UIViewPropertyAnimator alloc]
             initWithDuration:CATransaction.animationDuration
             timingParameters:timing];
@@ -159,7 +190,8 @@
                                     withParentContainerSize:bounds.size];
     CGFloat leftWidth = contentSize.width;
     BOOL contentResized = !CGSizeEqualToSize(self.content.view.bounds.size, contentSize);
-    [UIView performWithoutAnimation:^{
+    BHTPerformWithoutAnimation(^{
+        self.content.view.clipsToBounds = YES;
         self.content.view.frame = CGRectMake(0, 0, leftWidth, bounds.size.height);
         if (contentResized) {
             [self.content.view setNeedsLayout];
@@ -169,11 +201,25 @@
             CGFloat detailWidth = bounds.size.width - leftWidth - dividerWidth;
             self.divider.bounds = CGRectMake(0, 0, dividerWidth, bounds.size.height);
             self.divider.center = CGPointMake(leftWidth + dividerWidth / 2.0, bounds.size.height / 2.0);
+            self.detail.view.clipsToBounds = YES;
             self.detail.view.bounds = CGRectMake(0, 0, detailWidth, bounds.size.height);
             self.detail.view.center = CGPointMake(leftWidth + dividerWidth + detailWidth / 2.0, bounds.size.height / 2.0);
         }
-        [self.columnAnchor restore];
-    }];
+    });
+    if (contentResized && self.appeared && !self.flushingLayout) {
+        self.flushingLayout = YES;
+        BHTPerformWithoutAnimation(^{
+            BHTLayoutTweetColumnChrome(self);
+            BHTFlushSplitColumnView(self.content.view);
+            if (self.detailVisible) BHTFlushSplitColumnView(self.detail.viewIfLoaded);
+            [self.columnAnchor restore];
+        });
+        self.flushingLayout = NO;
+    } else if (self.columnAnchor && !self.flushingLayout) {
+        BHTPerformWithoutAnimation(^{
+            [self.columnAnchor restore];
+        });
+    }
     [BHTTweetState(self) scheduleUpdate];
 }
 
@@ -255,11 +301,12 @@ BOOL NFBBackGestureReplacesSplitClose(void); // BackGesture.m
         BHTTweetScrollAnchor* anchor = self.nativeScrollAnchor ?: [BHTTweetScrollAnchor anchorInView:[self currentPrimary].viewIfLoaded];
         self.nativeScrollAnchor = nil;
         // X's legacy animator also animates the feed's row reflow.
-        [UIView performWithoutAnimation:^{
+        BHTPerformWithoutAnimation(^{
             [self.split setDisplayExtendedContent:visible animated:NO];
             [self.split.viewIfLoaded layoutIfNeeded];
+            BHTFlushSplitColumnView(self.split.viewIfLoaded);
             [anchor restore];
-        }];
+        });
         self.nativeColumnTransitioning = NO;
     }
 }
@@ -356,7 +403,22 @@ BOOL NFBBackGestureReplacesSplitClose(void); // BackGesture.m
     self.active = YES;
     // X has already built this controller, including the account, tweet model,
     // reply sorting and navigation metadata. Only its destination changes.
-    [self.detail setViewControllers:@[controller] animated:NO];
+    // Pre-size detail.view before installing the conversation so it lays out
+    // once at the final detail column width.
+    BHTPerformWithoutAnimation(^{
+        if (self.glassHost && !self.glassHost.detailVisible && self.glassHost.isViewLoaded) {
+            CGSize parentSize = self.glassHost.view.bounds.size;
+            if (parentSize.width > 0 && parentSize.height > 0) {
+                CGFloat dividerWidth = 1.0 / MAX(self.glassHost.view.window.screen.scale, 1.0);
+                CGFloat availableWidth = MAX(0.0, parentSize.width - dividerWidth);
+                CGFloat leftWidth = floor(availableWidth * BHTSplitTweetPrimaryWidthFraction);
+                CGFloat detailWidth = availableWidth - leftWidth;
+                self.detail.view.transform = CGAffineTransformIdentity;
+                self.detail.view.bounds = CGRectMake(0, 0, detailWidth, parentSize.height);
+            }
+        }
+        [self.detail setViewControllers:@[controller] animated:NO];
+    });
     [self setDetailVisible:YES animated:YES];
     [self installCloseItem];
     self.updating = NO;

@@ -58,8 +58,10 @@
 @property (nonatomic, strong) UIView* divider;
 @property (nonatomic) BOOL detailVisible;
 @property (nonatomic) BOOL appeared;
+@property (nonatomic) BOOL flushingLayout;
 @property (nonatomic, strong) UIViewPropertyAnimator* columnAnimator;
 @property (nonatomic, strong) BHTTweetScrollAnchor* columnAnchor;
+@property (nonatomic, strong) BHTTweetScrollAnchor* lastOpenedAnchor;
 - (instancetype)initWithContent:(UIViewController*)content detail:(UINavigationController*)detail;
 - (BOOL)hasRoomForDetail;
 - (void)finishColumnAnimation;

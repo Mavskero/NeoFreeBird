@@ -33,12 +33,14 @@ subprocess.run(['xcrun', '--sdk', 'iphonesimulator', 'clang', '-target', platfor
 subprocess.run(['codesign', '--force', '--sign', '-', str(bundle)], check=True)
 subprocess.run(['xcrun', 'simctl', 'install', args.simulator, str(bundle)], check=True)
 container = Path(subprocess.check_output(['xcrun', 'simctl', 'get_app_container', args.simulator, identifier, 'data'], text=True).strip())
-for name in ['results.json', 'before.png', 'open.png']:
+for name in ['results.json', 'before.png', 'mid_open.png', 'open.png']:
     (container/'Documents'/name).unlink(missing_ok=True)
 subprocess.run(['xcrun', 'simctl', 'launch', '--terminate-running-process', '--console', args.simulator, identifier], timeout=40)
 report = json.loads((container/'Documents/results.json').read_text())
-for name in ['results.json', 'before.png', 'open.png']:
-    (build/name).write_bytes((container/'Documents'/name).read_bytes())
+for name in ['results.json', 'before.png', 'mid_open.png', 'open.png']:
+    src = container/'Documents'/name
+    if src.exists():
+        (build/name).write_bytes(src.read_bytes())
 print(json.dumps(report, indent=2))
 if not args.baseline and not report['passed']:
     raise SystemExit(1)

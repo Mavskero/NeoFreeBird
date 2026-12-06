@@ -1,8 +1,62 @@
 #import "SplitTweetTransition.h"
 #import <QuartzCore/QuartzCore.h>
 #import <math.h>
+#import <objc/message.h>
 #import <os/log.h>
 #import <os/signpost.h>
+
+void BHTPerformWithoutAnimation(void (^actions)(void)) {
+    if (!actions) return;
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    [UIView performWithoutAnimation:actions];
+    [CATransaction commit];
+}
+
+// X's timeline hierarchy defers two steps after its container width changes:
+// 1. LegacyPagingViewController invalidates its horizontal UICollectionViewLayout
+//    in viewDidLayoutSubviews without calling layoutIfNeeded, leaving the active
+//    page cell at the previous width until a later layout pass.
+// 2. TFNDataViewController responds to layoutMetricsDidChange:to: with an async
+//    0s timer (setNeedsReloadData:YES), while inner T1StandardStatusView instances
+//    immediately re-wrap to the new width inside stale row heights.
+// Walking the visible subtree top-down flushes both synchronously before the
+// frame commits, so the left column never paints stale heights or reloads mid-slide.
+static void BHTFlushSplitSubtree(UIView* view, NSMutableSet<UIViewController*>* flushed, NSUInteger depth) {
+    if (!view || depth > 48 || view.hidden || view.alpha < 0.01) return;
+    [view layoutIfNeeded];
+    id responder = view.nextResponder;
+    if ([responder isKindOfClass:UIViewController.class]) {
+        UIViewController* controller = (UIViewController*)responder;
+        if (controller.viewIfLoaded == view && ![flushed containsObject:controller]) {
+            [flushed addObject:controller];
+            SEL reload = NSSelectorFromString(@"reloadDataIfNeeded");
+            Class dataViewControllerClass = NSClassFromString(@"TFNDataViewController");
+            if ((!dataViewControllerClass || [controller isKindOfClass:dataViewControllerClass]) &&
+                [controller respondsToSelector:reload]) {
+                ((void (*)(id, SEL))objc_msgSend)(controller, reload);
+                [view layoutIfNeeded];
+            }
+        }
+    }
+    BOOL clipScroll = [view isKindOfClass:UIScrollView.class] && view.clipsToBounds;
+    CGRect visibleBounds = view.bounds;
+    NSArray<UIView*>* subviews = [view.subviews copy];
+    for (UIView* child in subviews) {
+        if (clipScroll && !CGRectIsEmpty(child.frame) && !CGRectIntersectsRect(child.frame, visibleBounds)) {
+            continue;
+        }
+        BHTFlushSplitSubtree(child, flushed, depth + 1);
+    }
+}
+
+void BHTFlushSplitColumnView(UIView* rootView) {
+    if (!rootView) return;
+    NSMutableSet<UIViewController*>* flushed = [NSMutableSet set];
+    BHTPerformWithoutAnimation(^{
+        BHTFlushSplitSubtree(rootView, flushed, 0);
+    });
+}
 
 @interface BHTTweetScrollAnchor ()
 @property (nonatomic, weak, readwrite) UIScrollView* scrollView;
@@ -16,6 +70,21 @@
 @end
 
 @implementation BHTTweetScrollAnchor
+
++ (BOOL)isVerticalList:(UIScrollView*)scrollView {
+    if ([scrollView isKindOfClass:UITableView.class]) return YES;
+    if (![scrollView isKindOfClass:UICollectionView.class]) return NO;
+    UICollectionView* collection = (UICollectionView*)scrollView;
+    if (collection.pagingEnabled) return NO;
+    if ([collection.collectionViewLayout isKindOfClass:UICollectionViewFlowLayout.class]) {
+        UICollectionViewFlowLayout* flow = (UICollectionViewFlowLayout*)collection.collectionViewLayout;
+        if (flow.scrollDirection == UICollectionViewScrollDirectionHorizontal) return NO;
+    }
+    CGSize bounds = collection.bounds.size;
+    CGSize content = collection.contentSize;
+    if (content.width > bounds.width + 1.0 && content.height <= bounds.height + 1.0) return NO;
+    return YES;
+}
 
 + (instancetype)anchorForCell:(UIView*)cell inList:(UIScrollView*)list {
     NSIndexPath* indexPath = nil;
@@ -50,8 +119,12 @@
         if ([current isKindOfClass:UITableViewCell.class] || [current isKindOfClass:UICollectionViewCell.class]) {
             cell = current;
         } else if ([current isKindOfClass:UITableView.class] || [current isKindOfClass:UICollectionView.class]) {
-            BHTTweetScrollAnchor* candidate = [self anchorForCell:cell inList:(UIScrollView*)current];
-            if (candidate) anchor = candidate;
+            UIScrollView* list = (UIScrollView*)current;
+            if ([self isVerticalList:list]) {
+                BHTTweetScrollAnchor* candidate = [self anchorForCell:cell inList:list];
+                if (candidate) anchor = candidate;
+            }
+            cell = nil;
         }
     }
     return anchor;
@@ -59,40 +132,69 @@
 
 + (instancetype)anchorInView:(UIView*)view {
     if (!view.window || view.hidden || view.alpha < 0.01) return nil;
-    NSArray<UIView*>* cells = nil;
-    UIView* selected = nil;
-    if ([view isKindOfClass:UITableView.class]) {
-        UITableView* table = (UITableView*)view;
-        cells = table.visibleCells;
-        NSIndexPath* selection = table.indexPathForSelectedRow;
-        if (selection) selected = [table cellForRowAtIndexPath:selection];
-    } else if ([view isKindOfClass:UICollectionView.class]) {
-        UICollectionView* collection = (UICollectionView*)view;
-        cells = collection.visibleCells;
-        NSIndexPath* selection = collection.indexPathsForSelectedItems.firstObject;
-        if (selection) selected = [collection cellForItemAtIndexPath:selection];
-    }
-    if (cells.count) {
-        UIView* first = selected;
-        for (UIView* cell in cells) {
-            if (!first || CGRectGetMinY(cell.frame) < CGRectGetMinY(first.frame)) first = cell;
+    if ([view isKindOfClass:UIScrollView.class] && [self isVerticalList:(UIScrollView*)view]) {
+        NSArray<UIView*>* cells = nil;
+        UIView* selected = nil;
+        if ([view isKindOfClass:UITableView.class]) {
+            UITableView* table = (UITableView*)view;
+            cells = table.visibleCells;
+            NSIndexPath* selection = table.indexPathForSelectedRow;
+            if (selection) selected = [table cellForRowAtIndexPath:selection];
+        } else if ([view isKindOfClass:UICollectionView.class]) {
+            UICollectionView* collection = (UICollectionView*)view;
+            cells = collection.visibleCells;
+            NSIndexPath* selection = collection.indexPathsForSelectedItems.firstObject;
+            if (selection) selected = [collection cellForItemAtIndexPath:selection];
         }
-        return [self anchorForCell:selected ?: first inList:(UIScrollView*)view];
+        if (cells.count) {
+            UIView* first = selected;
+            for (UIView* cell in cells) {
+                if (!first || CGRectGetMinY(cell.frame) < CGRectGetMinY(first.frame)) first = cell;
+            }
+            return [self anchorForCell:selected ?: first inList:(UIScrollView*)view];
+        }
     }
+    BOOL clipScroll = [view isKindOfClass:UIScrollView.class] && view.clipsToBounds;
+    CGRect visibleBounds = view.bounds;
     BHTTweetScrollAnchor* best = nil;
     CGFloat bestArea = 0;
     for (UIView* child in view.subviews) {
+        if (clipScroll && !CGRectIsEmpty(child.frame) && !CGRectIntersectsRect(child.frame, visibleBounds)) {
+            continue;
+        }
         BHTTweetScrollAnchor* candidate = [self anchorInView:child];
         if (!candidate) continue;
         CGRect visible = [candidate.scrollView convertRect:candidate.scrollView.bounds toView:view.window];
         visible = CGRectIntersection(visible, view.window.bounds);
         CGFloat area = CGRectIsNull(visible) ? 0 : CGRectGetWidth(visible) * CGRectGetHeight(visible);
-        if (candidate && area > bestArea) {
+        if (area > bestArea) {
             best = candidate;
             bestArea = area;
         }
     }
     return best;
+}
+
+- (instancetype)refreshedAnchor {
+    UIScrollView* list = self.scrollView;
+    NSIndexPath* index = self.indexPath;
+    if (!list || !index || !list.window) return nil;
+    UIView* cell = nil;
+    if ([list isKindOfClass:UITableView.class]) {
+        UITableView* table = (UITableView*)list;
+        if (table.numberOfSections != self.sectionCount || index.section >= table.numberOfSections ||
+            [table numberOfRowsInSection:index.section] != self.itemCount) return nil;
+        cell = [table cellForRowAtIndexPath:index];
+    } else if ([list isKindOfClass:UICollectionView.class]) {
+        UICollectionView* collection = (UICollectionView*)list;
+        if (collection.numberOfSections != self.sectionCount || index.section >= collection.numberOfSections ||
+            [collection numberOfItemsInSection:index.section] != self.itemCount) return nil;
+        cell = [collection cellForItemAtIndexPath:index];
+    }
+    if (!cell) return nil;
+    CGRect visible = CGRectIntersection([cell convertRect:cell.bounds toView:list.window], list.window.bounds);
+    if (CGRectIsNull(visible) || CGRectGetHeight(visible) < 1.0) return nil;
+    return [BHTTweetScrollAnchor anchorForCell:cell inList:list];
 }
 
 - (CGRect)itemRect {
@@ -118,9 +220,9 @@
     UIScrollView* list = self.scrollView;
     if (self.restoring || !self.window || list.window != self.window || list.tracking || list.dragging || list.decelerating) return;
     self.restoring = YES;
-    [UIView performWithoutAnimation:^{
+    BHTPerformWithoutAnimation(^{
         // Self-sizing lists can resolve another height estimate when the offset changes.
-        for (NSUInteger pass = 0; pass < 3; pass++) {
+        for (NSUInteger pass = 0; pass < 4; pass++) {
             [list layoutIfNeeded];
             CGRect rect = [self itemRect];
             if (CGRectIsNull(rect)) break;
@@ -134,7 +236,8 @@
             offset.y = target;
             [list setContentOffset:offset animated:NO];
         }
-    }];
+        [list layoutIfNeeded];
+    });
     self.restoring = NO;
 }
 
