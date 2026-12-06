@@ -10,7 +10,7 @@ from pathlib import Path
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument('--simulator', required=True, help='UDID of a booted iOS simulator')
 parser.add_argument('--build-dir', required=True, type=Path)
-parser.add_argument('--baseline', action='store_true', help='Compare against the v7.4.0-mav.12 split implementation')
+parser.add_argument('--baseline', action='store_true', help='Compare against the v7.4.0-mav.15 split implementation')
 args = parser.parse_args()
 root = Path(__file__).resolve().parents[1]
 build = args.build_dir.resolve()
@@ -24,9 +24,9 @@ if args.baseline:
     baseline_dir.mkdir(exist_ok=True)
     transition = baseline_dir/'SplitTweetTransition.m'
     for name in ['SplitTweetTransition.m', 'SplitTweetTransition.h', 'SplitTweetView.h']:
-        contents = subprocess.check_output(['git', 'show', 'v7.4.0-mav.12:src/Hooks/SplitTweetView/'+name], cwd=root)
+        contents = subprocess.check_output(['git', 'show', 'v7.4.0-mav.15:src/Hooks/SplitTweetView/'+name], cwd=root)
         (baseline_dir/name).write_bytes(contents)
-    source = subprocess.check_output(['git', 'show', 'v7.4.0-mav.12:src/Hooks/SplitTweetView/SplitTweetView.x'], cwd=root, text=True)
+    source = subprocess.check_output(['git', 'show', 'v7.4.0-mav.15:src/Hooks/SplitTweetView/SplitTweetView.x'], cwd=root, text=True)
 # Compile the same container and routing state as the tweak, without Logos hooks.
 implementation = source.partition('%group BHTIPadModernTweetColumn')[0]
 assert '@implementation BHTSplitTweetHostController' in implementation and '@implementation BHTSplitTweetState' in implementation
@@ -42,11 +42,11 @@ subprocess.run(['xcrun', '--sdk', 'iphonesimulator', 'clang', '-target', platfor
 subprocess.run(['codesign', '--force', '--sign', '-', str(bundle)], check=True)
 subprocess.run(['xcrun', 'simctl', 'install', args.simulator, str(bundle)], check=True)
 container = Path(subprocess.check_output(['xcrun', 'simctl', 'get_app_container', args.simulator, identifier, 'data'], text=True).strip())
-for name in ['results.json', 'before.png', 'mid_open.png', 'stopped.png', 'open.png']:
+for name in ['results.json', 'before.png', 'mid_open.png', 'stopped.png', 'open.png', 'mid_close.png', 'closed.png']:
     (container/'Documents'/name).unlink(missing_ok=True)
 subprocess.run(['xcrun', 'simctl', 'launch', '--terminate-running-process', '--console', args.simulator, identifier, '-sample-midpoint'], timeout=100)
 report = json.loads((container/'Documents/results.json').read_text())
-for name in ['results.json', 'before.png', 'mid_open.png', 'stopped.png', 'open.png']:
+for name in ['results.json', 'before.png', 'mid_open.png', 'stopped.png', 'open.png', 'mid_close.png', 'closed.png']:
     src = container/'Documents'/name
     if src.exists():
         (build/name).write_bytes(src.read_bytes())

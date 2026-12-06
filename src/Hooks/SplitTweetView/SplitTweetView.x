@@ -79,7 +79,7 @@ static const NSTimeInterval BHTColumnDuration = 0.24;
     BOOL onScreenTransition = animated && self.appeared && self.view.window;
     BOOL animate = onScreenTransition && !UIAccessibilityIsReduceMotionEnabled() && UIView.areAnimationsEnabled;
     BHTTweetColumnCover* cover = nil;
-    if (visible && onScreenTransition) {
+    if (onScreenTransition) {
         cover = [BHTTweetColumnCover captureContent:self.content.view inContainer:self.view anchor:self.columnAnchor];
         if (cover) [self.view insertSubview:cover aboveSubview:self.content.view];
     }
@@ -103,8 +103,8 @@ static const NSTimeInterval BHTColumnDuration = 0.24;
     // never draws stale row heights or implicit layer trails while detail slides in.
     self.flushingLayout = YES;
     BHTPerformWithoutAnimation(^{
+        self->_detailVisible = visible;
         if (visible) {
-            self->_detailVisible = YES;
             self.content.view.clipsToBounds = YES;
             self.detail.view.clipsToBounds = YES;
             [self.view bringSubviewToFront:self.divider];
@@ -137,27 +137,16 @@ static const NSTimeInterval BHTColumnDuration = 0.24;
         BHTSplitTweetHostController* host = weakSelf;
         if (!host) return;
         host.columnAnimator = nil;
-        if (!visible) {
-            host.flushingLayout = YES;
-            BHTPerformWithoutAnimation(^{
-                host.detail.view.transform = CGAffineTransformIdentity;
-                host.divider.transform = CGAffineTransformIdentity;
-                host->_detailVisible = NO;
+        BHTPerformWithoutAnimation(^{
+            if (!visible) {
                 [host.detail.view removeFromSuperview];
                 [host.detail removeFromParentViewController];
-                [host.view setNeedsLayout];
-                [host.view layoutIfNeeded];
-                BHTLayoutTweetColumnChrome(host);
-                BHTFlushSplitColumnView(host.content.view);
-                [host.columnAnchor restore];
-            });
-            host.flushingLayout = NO;
-        } else {
-            BHTPerformWithoutAnimation(^{
-                [host.columnAnchor restore];
-                [cover revealWhenSettled:host.columnAnchor];
-            });
-        }
+                host.detail.view.transform = CGAffineTransformIdentity;
+                host.divider.transform = CGAffineTransformIdentity;
+            }
+            [host.columnAnchor restore];
+            [cover revealWhenSettled:host.columnAnchor];
+        });
         host.columnAnchor = nil;
         host.divider.hidden = !visible;
         if (forwardAppearance) [host.detail endAppearanceTransition];
@@ -316,11 +305,26 @@ BOOL NFBBackGestureReplacesSplitClose(void); // BackGesture.m
     } else {
         [self finishNativeOpening];
         UIView* content = [self currentPrimary].viewIfLoaded;
-        BHTTweetScrollAnchor* anchor = self.nativeScrollAnchor ?: [BHTTweetScrollAnchor anchorInView:content];
-        self.nativeScrollAnchor = nil;
+        BHTTweetScrollAnchor* anchor = visible ? self.nativeScrollAnchor : [self.nativeScrollAnchor refreshedAnchor];
+        if (![anchor.scrollView isDescendantOfView:content]) anchor = [BHTTweetScrollAnchor anchorInView:content];
+        self.nativeScrollAnchor = visible ? anchor : nil;
         BHTTweetColumnCover* cover = nil;
-        if (visible && animated) {
-            cover = [BHTTweetColumnCover captureContent:content inContainer:self.split.view anchor:anchor];
+        UIView* container = self.split.viewIfLoaded;
+        UIView* departing = nil;
+        BOOL animate = animated && !UIAccessibilityIsReduceMotionEnabled() && UIView.areAnimationsEnabled;
+        if (animated) {
+            cover = [BHTTweetColumnCover captureContent:content inContainer:container anchor:anchor];
+            if (cover && !visible && animate) {
+                CGRect left = [content convertRect:content.bounds toView:container];
+                CGRect right = CGRectMake(CGRectGetMaxX(left), CGRectGetMinY(left),
+                                          CGRectGetMaxX(container.bounds) - CGRectGetMaxX(left), CGRectGetHeight(left));
+                if (!CGRectIsEmpty(right)) {
+                    departing = [container resizableSnapshotViewFromRect:right afterScreenUpdates:NO withCapInsets:UIEdgeInsetsZero];
+                    departing.frame = right;
+                    departing.userInteractionEnabled = NO;
+                    departing.accessibilityElementsHidden = YES;
+                }
+            }
         }
         BHTPerformWithoutAnimation(^{
             [self.split setDisplayExtendedContent:visible animated:NO];
@@ -329,10 +333,11 @@ BOOL NFBBackGestureReplacesSplitClose(void); // BackGesture.m
             [anchor restore];
         });
         self.nativeColumnTransitioning = NO;
-        if (cover && CGRectGetWidth(cover.bounds) > CGRectGetWidth(content.bounds) + 1) {
-            [self.split.view addSubview:cover];
+        if (cover && fabs(CGRectGetWidth(cover.bounds) - CGRectGetWidth(content.bounds)) > 1) {
+            [container addSubview:cover];
+            if (departing) [container addSubview:departing];
             [cover prepareDestination:content anchor:anchor];
-            if (UIAccessibilityIsReduceMotionEnabled() || !UIView.areAnimationsEnabled) {
+            if (!animate) {
                 BHTPerformWithoutAnimation(^{ [cover animateToDestinationOverDuration:0]; });
                 [cover revealWhenSettled:anchor];
                 return;
@@ -340,6 +345,7 @@ BOOL NFBBackGestureReplacesSplitClose(void); // BackGesture.m
             UIViewPropertyAnimator* animator = [[UIViewPropertyAnimator alloc]
                 initWithDuration:BHTColumnDuration curve:UIViewAnimationCurveEaseOut animations:^{
                     [cover animateToDestinationOverDuration:BHTColumnDuration];
+                    departing.transform = CGAffineTransformMakeTranslation(CGRectGetWidth(departing.bounds), 0);
                 }];
             self.nativeOpenAnimator = animator;
             __weak BHTSplitTweetState* weakSelf = self;
@@ -348,6 +354,8 @@ BOOL NFBBackGestureReplacesSplitClose(void); // BackGesture.m
                     [anchor restore];
                     [cover revealWhenSettled:anchor];
                 });
+                [departing removeFromSuperview];
+                if (!visible) [weakSelf discardHiddenDetail];
                 weakSelf.nativeOpenAnimator = nil;
                 [weakSelf scheduleUpdate];
             }];
@@ -384,7 +392,7 @@ BOOL NFBBackGestureReplacesSplitClose(void); // BackGesture.m
 }
 
 - (void)discardHiddenDetail {
-    if (!self.active) {
+    if (!self.active && self.detail && self.emptyController) {
         [self.detail setViewControllers:@[self.emptyController] animated:NO];
     }
 }
@@ -409,7 +417,7 @@ BOOL NFBBackGestureReplacesSplitClose(void); // BackGesture.m
                               }];
     } else {
         [self setDetailVisible:NO animated:animated];
-        if (!animated || UIAccessibilityIsReduceMotionEnabled()) [self discardHiddenDetail];
+        if (!self.nativeOpenAnimator) [self discardHiddenDetail];
     }
 }
 

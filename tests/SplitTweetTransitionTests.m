@@ -429,6 +429,10 @@ BOOL NFBBackGestureReplacesSplitClose(void) {
 @property (nonatomic) NSInteger implicitLayerAnimCount;
 @property (nonatomic) CGFloat maxDetailOvershoot;
 @property (nonatomic) BOOL midScreenshotTaken;
+@property (nonatomic) BOOL sampledClose;
+@property (nonatomic) NSInteger narrowAvatarX;
+@property (nonatomic) NSInteger narrowWordX;
+@property (nonatomic) double openingSetupMs;
 @property (nonatomic) CFTimeInterval startedAt;
 @property (nonatomic) double firstFrameMs;
 @property (nonatomic) double warmFirstFrameMs;
@@ -553,7 +557,19 @@ BOOL NFBBackGestureReplacesSplitClose(void) {
     } else if ([stage isEqualToString:@"stopped.png"]) {
         self.stoppedWordY = wordY;
         self.stoppedPixels = pixels;
+    } else if ([stage isEqualToString:@"mid_close.png"]) {
+        [self record:@"left_column_expands_while_detail_is_leaving"
+              passed:left > self.narrowAvatarX && left < self.originalAvatarX &&
+                     wordY > self.wideWordY && wordY < self.stoppedWordY &&
+                     wordX > MIN(self.narrowWordX, self.wideWordX) && wordX < MAX(self.narrowWordX, self.wideWordX)
+               extra:@{@"avatar_x": @(left), @"word_x": @(wordX), @"word_y": @(wordY)}];
+    } else if ([stage isEqualToString:@"closed.png"]) {
+        [self record:@"timeline_returns_to_original_layout"
+              passed:self.sampledClose && fabs(left - self.originalAvatarX) <= 1 &&
+                     labs(wordX - self.wideWordX) <= 1 && labs(wordY - self.wideWordY) <= 1 extra:nil];
     } else if ([stage isEqualToString:@"open.png"]) {
+        self.narrowAvatarX = left;
+        self.narrowWordX = wordX;
         [self record:@"wrapped_text_moves_during_detail_slide"
               passed:self.wideWordY >= 0 && self.midWordY > self.wideWordY + 1 && self.midWordY < wordY - 1
                extra:@{@"wide": @(self.wideWordY), @"in_motion": @(self.midWordY), @"narrow": @(wordY)}];
@@ -626,6 +642,12 @@ BOOL NFBBackGestureReplacesSplitClose(void) {
                    @"primary_found": @([state currentPrimary] != nil),
                    @"in_window": @(split.currentTabNavigationController.view.window != nil),
                    @"animations_enabled": @(UIView.areAnimationsEnabled)}];
+    [state setDetailVisible:YES animated:NO];
+    [state setDetailVisible:NO animated:YES];
+    BOOL nativeClosing = state.nativeOpenAnimator != nil && split.view.subviews.count > 1;
+    [state finishNativeOpening];
+    [self record:@"native_close_animates_and_cleans_up_on_interruption"
+          passed:nativeClosing && !state.nativeOpenAnimator && split.view.subviews.count == 1 extra:nil];
     [split willMoveToParentViewController:nil];
     [split.view removeFromSuperview];
     [split removeFromParentViewController];
@@ -670,6 +692,7 @@ BOOL NFBBackGestureReplacesSplitClose(void) {
         BHTTweetOpenTrace* trace = [[BHTTweetOpenTrace alloc] initWithTapTime:self.startedAt routeTime:self.startedAt];
         self.activeFeed.injectOutgoingRow = YES;
         [self.host setDetailVisible:YES animated:YES completion:nil];
+        self.openingSetupMs = (CACurrentMediaTime() - self.startedAt) * 1000;
         [self record:@"outgoing_row_present_when_narrow_capture_was_taken"
               passed:self.activeFeed.outgoingRow.window != nil extra:nil];
         [self record:@"core_text_post_opens_in_detail_column"
@@ -719,7 +742,7 @@ BOOL NFBBackGestureReplacesSplitClose(void) {
         CALayer* layer = self.host.detail.view.layer.presentationLayer;
         CGFloat restingDetailX = CGRectGetMaxX(self.host.content.view.frame) + CGRectGetWidth(self.host.divider.bounds);
         if (layer) {
-            if (self.firstFrameMs == 0 && CGRectIntersectsRect(layer.frame, self.host.view.bounds)) {
+            if (self.firstFrameMs == 0 && CGRectGetMinX(layer.frame) < CGRectGetMaxX(self.host.view.bounds) - 1) {
                 self.firstFrameMs = (link.targetTimestamp - self.startedAt) * 1000.0;
             }
             CGFloat overshoot = restingDetailX - CGRectGetMinX(layer.frame);
@@ -769,11 +792,28 @@ BOOL NFBBackGestureReplacesSplitClose(void) {
             self.activeFeed.asyncTimerFireCount = 0;
             [self.host setDetailVisible:NO animated:YES completion:nil];
             self.phase = 3;
+            self.frames = 0;
         }
     } else if (self.phase == 3) {
         [self inspectActiveFeedForStaleState];
         self.maxCloseDrift = MAX(self.maxCloseDrift, fabs([self rowY] - self.originalY));
-        if (!self.host.columnAnimator) {
+        UIViewPropertyAnimator* animator = self.host.columnAnimator;
+        BOOL sampleMidpoint = [NSProcessInfo.processInfo.arguments containsObject:@"-sample-midpoint"];
+        if (animator && sampleMidpoint && self.frames == 1) {
+            [animator pauseAnimation];
+            animator.fractionComplete = 0.55;
+        }
+        CGFloat dividerX = CGRectGetMinX(self.host.divider.layer.presentationLayer.frame);
+        CGFloat travel = CGRectGetWidth(self.host.detail.view.bounds);
+        CGFloat remaining = CGRectGetWidth(self.host.view.bounds) - dividerX;
+        BOOL sample = sampleMidpoint ? self.frames == 4 : remaining < travel * 0.80 && remaining > travel * 0.15;
+        if (animator && !self.sampledClose && sample) {
+            [self screenshot:@"mid_close.png"];
+            self.sampledClose = YES;
+            if (sampleMidpoint) [animator continueAnimationWithTimingParameters:nil durationFactor:1];
+        }
+        if (!animator && !self.cover) {
+            [self screenshot:@"closed.png"];
             [self record:@"animated_close_clicked_row" drift:self.maxCloseDrift];
             [self record:@"zero_stale_left_frames_on_close"
                   passed:(self.staleLayoutFrames == 0 && self.activeFeed.asyncTimerFireCount == 0)
@@ -796,7 +836,7 @@ BOOL NFBBackGestureReplacesSplitClose(void) {
         }
     } else if (self.phase == 4) {
         CALayer* layer = self.host.detail.view.layer.presentationLayer;
-        if (!layer || !CGRectIntersectsRect(layer.frame, self.host.view.bounds)) return;
+        if (!layer || CGRectGetMinX(layer.frame) >= CGRectGetMaxX(self.host.view.bounds) - 1) return;
         self.warmFirstFrameMs = (link.targetTimestamp - self.startedAt) * 1000.0;
         [self.host setDetailVisible:NO animated:YES completion:nil];
         [self.host setDetailVisible:YES animated:YES completion:nil];
@@ -804,6 +844,25 @@ BOOL NFBBackGestureReplacesSplitClose(void) {
         [self.host setDetailVisible:NO animated:NO completion:nil];
         [self record:@"interruption_removes_cover" passed:!self.cover extra:nil];
         [self record:@"interrupted_open_close_open" drift:fabs([self rowY] - self.originalY)];
+        self.host.columnAnchor = [BHTTweetScrollAnchor anchorForTouchedView:[self.activeFeed.tableView cellForRowAtIndexPath:self.clicked]];
+        [self.host setDetailVisible:YES animated:NO completion:nil];
+        CGPoint offset = self.activeFeed.tableView.contentOffset;
+        offset.y += 57;
+        self.activeFeed.tableView.contentOffset = offset;
+        [self.activeFeed.tableView layoutIfNeeded];
+        CGFloat scrolledY = [self rowY];
+        [self.host setDetailVisible:NO animated:YES completion:nil];
+        [self.host finishColumnAnimation];
+        [self record:@"closing_keeps_updated_scroll_position" drift:fabs([self rowY] - scrolledY)];
+        [UIView performWithoutAnimation:^{
+            [self.host setDetailVisible:YES animated:YES completion:nil];
+            BOOL immediateOpen = self.host.detailVisible && !self.host.columnAnimator;
+            [self.host setDetailVisible:NO animated:YES completion:nil];
+            [self record:@"disabled_animations_apply_both_endpoints"
+                  passed:immediateOpen && !self.host.detailVisible && !self.host.columnAnimator &&
+                         CGRectGetWidth(self.host.content.view.bounds) == CGRectGetWidth(self.host.view.bounds) extra:nil];
+        }];
+        [self.host finishColumnAnimation];
         BHTTweetScrollAnchor* stale = [BHTTweetScrollAnchor anchorForTouchedView:[self.activeFeed.tableView cellForRowAtIndexPath:self.clicked]];
         self.activeFeed.rowCount = 0;
         [self.activeFeed.tableView reloadData];
@@ -823,6 +882,7 @@ BOOL NFBBackGestureReplacesSplitClose(void) {
         NSDictionary* report = @{
             @"passed": @(passed),
             @"results": self.results,
+            @"opening_setup_ms": @(self.openingSetupMs),
             @"first_frame_estimate_ms": @(self.firstFrameMs),
             @"warm_first_frame_estimate_ms": @(self.warmFirstFrameMs),
             @"initial_clicked_y": @(self.originalY),

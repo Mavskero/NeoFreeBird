@@ -340,17 +340,24 @@ static void BHTFindOutgoingLayers(UIView* view, UIScrollView* list, NSMutableArr
     for (UIView* child in view.subviews) BHTFindOutgoingLayers(child, list, outgoing);
 }
 
-static BOOL BHTFeedIsAnimating(CALayer* layer) {
+static BOOL BHTFeedIsAnimating(CALayer* layer, NSMutableArray<CALayer*>* disappearing) {
     if (layer.hidden) return NO;
     for (NSString* key in layer.animationKeys) {
-        if (BHTMovesRowContent([layer animationForKey:key])) return YES;
+        if (!BHTMovesRowContent([layer animationForKey:key])) continue;
+        if (disappearing && layer.opacity == 0) {
+            // Its final contribution is empty. Exclude just the fading layer
+            // instead of rasterizing the entire timeline for this case.
+            [disappearing addObject:layer];
+            return NO;
+        }
+        return YES;
     }
     if (layer.opacity < 0.01) return NO;
     // Text and action bars can move on standalone layers without animating
     // their owning views.
     for (CALayer* child in layer.sublayers) {
         if (layer.masksToBounds && !CGRectIntersectsRect(child.frame, layer.bounds)) continue;
-        if (BHTFeedIsAnimating(child)) return YES;
+        if (BHTFeedIsAnimating(child, disappearing)) return YES;
     }
     return NO;
 }
@@ -358,8 +365,12 @@ static BOOL BHTFeedIsAnimating(CALayer* layer) {
 // When row layers are still moving, rasterize their shared viewport at its
 // model positions. Snapshot the surrounding UIKit chrome normally so glass
 // bars keep their blur. The surface exists only for the synchronous readback.
-static CALayer* BHTModelViewport(UIScrollView* list, UIColor* background, UIGraphicsImageRendererFormat* format) {
-    if (!list || CGRectIsEmpty(list.bounds) || !BHTFeedIsAnimating(list.layer)) return nil;
+static CALayer* BHTModelViewport(UIScrollView* list, UIColor* background) {
+    if (!list || CGRectIsEmpty(list.bounds)) return nil;
+    UIGraphicsImageRendererFormat* format = [UIGraphicsImageRendererFormat preferredFormat];
+    format.scale = list.window.screen.scale;
+    format.opaque = YES;
+    format.preferredRange = UIGraphicsImageRendererFormatRangeStandard;
     UIGraphicsImageRenderer* renderer = [[UIGraphicsImageRenderer alloc] initWithSize:list.bounds.size format:format];
     UIImage* image = [renderer imageWithActions:^(UIGraphicsImageRendererContext* context) {
         [background setFill];
@@ -374,45 +385,28 @@ static CALayer* BHTModelViewport(UIScrollView* list, UIColor* background, UIGrap
     return surface;
 }
 
-// Wide pixels come from the screen the user actually tapped. Narrow pixels
-// come from the laid-out hierarchy with outgoing rows excluded. UIKit's
-// compositor also preserves material-backed bars and media surfaces.
-static UIImage* BHTColumnImage(UIView* content, UIColor* background, BOOL updated, UIScrollView* list) {
-    UIGraphicsImageRendererFormat* format = [UIGraphicsImageRendererFormat preferredFormat];
-    format.scale = content.window.screen.scale;
-    format.opaque = YES;
-    format.preferredRange = UIGraphicsImageRendererFormatRangeStandard;
-    UIGraphicsImageRenderer* renderer = [[UIGraphicsImageRenderer alloc] initWithSize:content.bounds.size format:format];
-    return [renderer imageWithActions:^(UIGraphicsImageRendererContext* context) {
-        CGRect rect = (CGRect){CGPointZero, content.bounds.size};
-        [background setFill];
-        UIRectFill(rect);
-        if (!updated) {
-            if (![content drawViewHierarchyInRect:rect afterScreenUpdates:NO]) [content.layer renderInContext:context.CGContext];
-            return;
-        }
-        NSMutableArray<CALayer*>* outgoing = [NSMutableArray array];
-        BHTFindOutgoingLayers(list, list, outgoing);
-        __block CALayer* modelViewport = nil;
-        @try {
-            BHTPerformWithoutAnimation(^{
-                for (CALayer* layer in outgoing) layer.hidden = YES;
-                modelViewport = BHTModelViewport(list, background, format);
-                if (modelViewport) [list.layer addSublayer:modelViewport];
-            });
-            BOOL pendingLayout = !UIView.areAnimationsEnabled || CATransaction.disableActions;
-            if (pendingLayout || ![content drawViewHierarchyInRect:rect afterScreenUpdates:YES]) {
-                [background setFill];
-                UIRectFill(rect);
-                [content.layer renderInContext:context.CGContext];
-            }
-        } @finally {
-            BHTPerformWithoutAnimation(^{
-                [modelViewport removeFromSuperlayer];
-                for (CALayer* layer in outgoing) layer.hidden = NO;
-            });
-        }
-    }];
+// Keep obsolete cells and presentation-only footers out of all the slices
+// while UIKit captures the new layout. Restore the live feed in the same call.
+static void BHTCaptureSettledColumn(UIColor* background, UIScrollView* list, void (^capture)(void)) {
+    NSMutableArray<CALayer*>* outgoing = [NSMutableArray array];
+    BHTFindOutgoingLayers(list, list, outgoing);
+    __block CALayer* modelViewport = nil;
+    @try {
+        BHTPerformWithoutAnimation(^{
+            for (CALayer* layer in outgoing) layer.hidden = YES;
+            NSMutableArray<CALayer*>* disappearing = [NSMutableArray array];
+            if (BHTFeedIsAnimating(list.layer, disappearing)) modelViewport = BHTModelViewport(list, background);
+            for (CALayer* layer in disappearing) layer.hidden = YES;
+            [outgoing addObjectsFromArray:disappearing];
+            if (modelViewport) [list.layer addSublayer:modelViewport];
+        });
+        capture();
+    } @finally {
+        BHTPerformWithoutAnimation(^{
+            [modelViewport removeFromSuperlayer];
+            for (CALayer* layer in outgoing) layer.hidden = NO;
+        });
+    }
 }
 
 // X and UIKit expose the attributed content through different accessors.
@@ -528,85 +522,51 @@ static NSDictionary<NSIndexPath*, NSValue*>* BHTReflowStops(UIScrollView* list, 
     return tops;
 }
 
-static UIView* BHTImageBand(UIImage* image, CGRect frame) {
-    UIView* pixels = [[UIView alloc] initWithFrame:(CGRect){CGPointZero, frame.size}];
-    pixels.layer.contents = (__bridge id)image.CGImage;
-    pixels.layer.contentsScale = image.scale;
-    pixels.layer.contentsRect = CGRectMake(0, frame.origin.y / image.size.height, 1, frame.size.height / image.size.height);
-    return pixels;
-}
-
-static void BHTExtendBandMargin(UIView* view, UIImage* image, CGRect rect) {
-    view.layer.contents = (__bridge id)image.CGImage;
-    view.layer.contentsRect = CGRectMake(0, rect.origin.y / image.size.height,
-                                         1.0 / CGImageGetWidth(image.CGImage), rect.size.height / image.size.height);
-}
-
 @interface BHTTweetReflowBand : UIView
-- (instancetype)initWithWide:(UIImage*)wide rect:(CGRect)start narrow:(UIImage*)narrow rect:(CGRect)end shift:(CGFloat)shift fitText:(BOOL)fitText;
-- (void)moveToDestinationOverDuration:(NSTimeInterval)duration;
+- (instancetype)initFrom:(CGRect)start to:(CGRect)end shift:(CGFloat)shift fitText:(BOOL)fitText;
+- (BOOL)captureFrom:(UIView*)content afterUpdates:(BOOL)updated;
+- (void)moveToDestination;
 @end
 
 @implementation BHTTweetReflowBand {
     CGRect _destination;
-    CGFloat _shift;
-    BOOL _fitText;
-    UIView* _wideSurface;
-    UIView* _widePixels;
-    UIView* _narrowPixels;
+    UIView* _pixels;
 }
 
-- (instancetype)initWithWide:(UIImage*)wide rect:(CGRect)start narrow:(UIImage*)narrow rect:(CGRect)end shift:(CGFloat)shift fitText:(BOOL)fitText {
+- (instancetype)initFrom:(CGRect)start to:(CGRect)end shift:(CGFloat)shift fitText:(BOOL)fitText {
     self = [super initWithFrame:start];
     if (self) {
         _destination = end;
-        _shift = shift;
-        _fitText = fitText;
         self.clipsToBounds = YES;
-        BHTExtendBandMargin(self, narrow, end);
-        _narrowPixels = BHTImageBand(narrow, end);
-        if (fitText) _narrowPixels.frame = CGRectMake(0, 0, end.size.width, start.size.height);
-        _narrowPixels.transform = CGAffineTransformMakeTranslation(-shift, 0);
-        [self addSubview:_narrowPixels];
-
-        _wideSurface = [[UIView alloc] initWithFrame:self.bounds];
-        _wideSurface.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-        BHTExtendBandMargin(_wideSurface, wide, start);
-        _widePixels = BHTImageBand(wide, start);
-        [_wideSurface addSubview:_widePixels];
-        [self addSubview:_wideSurface];
+        _pixels = [UIView new];
+        _pixels.frame = CGRectMake(-shift, 0, end.size.width, fitText ? start.size.height : end.size.height);
+        [self addSubview:_pixels];
     }
     return self;
 }
 
-- (void)moveToDestinationOverDuration:(NSTimeInterval)duration {
+- (BOOL)captureFrom:(UIView*)content afterUpdates:(BOOL)updated {
+    CGRect slice = CGRectOffset(_destination, content.bounds.origin.x, content.bounds.origin.y);
+    UIView* snapshot = [content resizableSnapshotViewFromRect:slice afterScreenUpdates:updated withCapInsets:UIEdgeInsetsZero];
+    if (!snapshot) return NO;
+    snapshot.frame = _pixels.bounds;
+    snapshot.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    [_pixels addSubview:snapshot];
+    return YES;
+}
+
+- (void)moveToDestination {
     self.frame = _destination;
-    _widePixels.transform = CGAffineTransformMakeTranslation(_shift, 0);
-    _narrowPixels.transform = CGAffineTransformIdentity;
-    if (_fitText) {
-        // Keep the complete interior paragraph between the header and the
-        // moving last line; cropping at its animated bottom would bisect glyphs.
-        _widePixels.bounds = CGRectMake(0, 0, _widePixels.bounds.size.width, _destination.size.height);
-        _widePixels.center = CGPointMake(_widePixels.bounds.size.width / 2, _destination.size.height / 2);
-        _narrowPixels.frame = (CGRect){CGPointZero, _destination.size};
-    }
-    BHTPerformWithoutAnimation(^{ self->_wideSurface.alpha = 0; });
-    if (duration > 0) {
-        // Change line breaks once, early in the same render-server animation.
-        // Both layouts keep moving through the switch. Only one can be visible.
-        CAKeyframeAnimation* wrap = [CAKeyframeAnimation animationWithKeyPath:@"opacity"];
-        wrap.calculationMode = kCAAnimationDiscrete;
-        wrap.values = @[@1, @0, @0];
-        wrap.keyTimes = @[@0, @0.14, @1];
-        wrap.duration = duration;
-        [_wideSurface.layer addAnimation:wrap forKey:@"BHTWrap"];
-    }
+    _pixels.frame = (CGRect){CGPointZero, _destination.size};
 }
 @end
 
 @implementation BHTTweetColumnCover {
-    UIImage* _wide;
-    NSDictionary<NSIndexPath*, NSValue*>* _wideStops;
+    UIView* _sourceSurface;
+    UIView* _sourcePixels;
+    CGFloat _shift;
+    __weak UIView* _pendingContent;
+    NSDictionary<NSIndexPath*, NSValue*>* _sourceStops;
     CGRect _destination;
     Class _landmarkClass;
     CGFloat _initialX;
@@ -624,10 +584,15 @@ static void BHTExtendBandMargin(UIView* view, UIImage* image, CGRect rect) {
     cover.accessibilityElementsHidden = YES;
     UIColor* background = anchor.scrollView.backgroundColor ?: content.backgroundColor;
     cover.backgroundColor = background && CGColorGetAlpha(background.CGColor) == 1 ? background : UIColor.systemBackgroundColor;
-    cover->_wide = BHTColumnImage(content, cover.backgroundColor, NO, anchor.scrollView);
-    UIImageView* initial = [[UIImageView alloc] initWithImage:cover->_wide];
-    [cover addSubview:initial];
-    cover->_wideStops = BHTReflowStops(anchor.scrollView, content);
+    cover->_sourcePixels = [content snapshotViewAfterScreenUpdates:NO];
+    if (!cover->_sourcePixels) return nil;
+    cover->_sourcePixels.frame = cover.bounds;
+    cover->_sourceSurface = [[UIView alloc] initWithFrame:cover.bounds];
+    cover->_sourceSurface.backgroundColor = cover.backgroundColor;
+    cover->_sourceSurface.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    [cover->_sourceSurface addSubview:cover->_sourcePixels];
+    [cover addSubview:cover->_sourceSurface];
+    cover->_sourceStops = BHTReflowStops(anchor.scrollView, content);
     UIView* cell = [anchor currentCell];
     UIView* landmark = nil;
     for (NSString* name in @[@"TFNAvatarImageView", @"T1StandardStatusView", @"UILabel"]) {
@@ -649,46 +614,47 @@ static void BHTExtendBandMargin(UIView* view, UIImage* image, CGRect rect) {
         return;
     }
     [anchor resolveResizedRows];
-    UIImage* narrow = BHTColumnImage(content, self.backgroundColor, YES, anchor.scrollView);
-    NSDictionary* narrowStops = BHTReflowStops(anchor.scrollView, content);
+    NSDictionary* destinationStops = BHTReflowStops(anchor.scrollView, content);
     UIView* cell = [anchor currentCell];
     UIView* landmark = _landmarkClass ? BHTFirstVisibleLandmark(cell, _landmarkClass) : cell;
-    CGFloat shift = landmark && isfinite(_initialX)
+    _shift = landmark && isfinite(_initialX)
         ? CGRectGetMinX([landmark convertRect:landmark.bounds toView:content]) - _initialX : 0;
-    [self.subviews.firstObject removeFromSuperview];
-    CGFloat wideTop = 0, narrowTop = 0, bandShift = shift;
-    NSArray* paths = [_wideStops.allKeys sortedArrayUsingSelector:@selector(compare:)];
+    CGSize sourceSize = self.bounds.size;
+    CGSize targetSize = content.bounds.size;
+    CGFloat scale = content.window.screen.scale;
+    CGFloat sourceTop = 0, targetTop = 0, bandShift = _shift;
+    NSArray* paths = [_sourceStops.allKeys sortedArrayUsingSelector:@selector(compare:)];
     // Joining only boundaries visible in both layouts also covers partial rows,
     // entering/leaving rows and non-list chrome without leaving holes.
     NSIndexPath* textEnd = nil;
     for (NSUInteger i = 0; i <= paths.count; ++i) {
-        CGFloat wideEnd = _wide.size.height, narrowEnd = narrow.size.height;
-        CGFloat nextShift = shift;
+        CGFloat sourceEnd = sourceSize.height, targetEnd = targetSize.height;
+        CGFloat nextShift = _shift;
         NSIndexPath* path = i < paths.count ? paths[i] : nil;
         if (path) {
-            if (!narrowStops[path]) continue;
-            CGPoint from = _wideStops[path].CGPointValue;
-            CGPoint to = [narrowStops[path] CGPointValue];
+            if (!destinationStops[path]) continue;
+            CGPoint from = _sourceStops[path].CGPointValue;
+            CGPoint to = [destinationStops[path] CGPointValue];
             if (isfinite(from.x) && isfinite(to.x)) nextShift = to.x - from.x;
-            wideEnd = round(from.y * _wide.scale) / _wide.scale;
-            narrowEnd = round(to.y * narrow.scale) / narrow.scale;
-            if (wideEnd <= wideTop || narrowEnd <= narrowTop ||
-                wideEnd >= _wide.size.height || narrowEnd >= narrow.size.height) continue;
+            sourceEnd = round(from.y * scale) / scale;
+            targetEnd = round(to.y * scale) / scale;
+            if (sourceEnd <= sourceTop || targetEnd <= targetTop ||
+                sourceEnd >= sourceSize.height || targetEnd >= targetSize.height) continue;
         }
-        CGRect start = CGRectMake(0, wideTop, _wide.size.width, wideEnd - wideTop);
-        CGRect end = CGRectMake(0, narrowTop, narrow.size.width, narrowEnd - narrowTop);
-        BHTTweetReflowBand* band = [[BHTTweetReflowBand alloc] initWithWide:_wide rect:start narrow:narrow rect:end shift:bandShift fitText:[textEnd isEqual:path]];
-        [self addSubview:band];
+        CGRect start = CGRectMake(0, sourceTop, sourceSize.width, sourceEnd - sourceTop);
+        CGRect end = CGRectMake(0, targetTop, targetSize.width, targetEnd - targetTop);
+        BHTTweetReflowBand* band = [[BHTTweetReflowBand alloc] initFrom:start to:end shift:bandShift fitText:[textEnd isEqual:path]];
+        [self insertSubview:band belowSubview:_sourceSurface];
         textEnd = nil;
         if (path && [path indexAtPosition:path.length - 1] == 1) {
             textEnd = [[path indexPathByRemovingLastIndex] indexPathByAddingIndex:2];
         }
         bandShift = nextShift;
-        wideTop = wideEnd;
-        narrowTop = narrowEnd;
+        sourceTop = sourceEnd;
+        targetTop = targetEnd;
     }
-    _wide = nil;
-    _wideStops = nil;
+    _pendingContent = content;
+    _sourceStops = nil;
     _revealAnchor = anchor;
     _settleLink = [CADisplayLink displayLinkWithTarget:self selector:@selector(checkLayout:)];
     [_settleLink addToRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes];
@@ -697,7 +663,37 @@ static void BHTExtendBandMargin(UIView* view, UIImage* image, CGRect rect) {
 - (void)animateToDestinationOverDuration:(NSTimeInterval)duration {
     if (!self.superview) return;
     self.frame = _destination;
-    for (BHTTweetReflowBand* band in self.subviews) [band moveToDestinationOverDuration:duration];
+    for (UIView* view in self.subviews) {
+        if ([view isKindOfClass:BHTTweetReflowBand.class]) [(BHTTweetReflowBand*)view moveToDestination];
+    }
+    _sourcePixels.transform = CGAffineTransformMakeTranslation(_shift, 0);
+    if (duration <= 0) [self captureDestinationPixels];
+}
+
+// Band geometry is already animating on the render server. Populate the
+// moving bands together after the first slide frame, while the opaque source
+// snapshot covers the live timeline. No bitmap readback delays the first frame.
+- (void)captureDestinationPixels {
+    UIView* content = _pendingContent;
+    _pendingContent = nil;
+    if (!content.window || !CGSizeEqualToSize(content.bounds.size, _destination.size)) {
+        [self removeFromSuperview];
+        return;
+    }
+    BHTCaptureSettledColumn(self.backgroundColor, _revealAnchor.scrollView, ^{
+        BOOL first = YES;
+        for (UIView* view in self.subviews) {
+            if (![view isKindOfClass:BHTTweetReflowBand.class]) continue;
+            if (![(BHTTweetReflowBand*)view captureFrom:content afterUpdates:first]) {
+                [self removeFromSuperview];
+                return;
+            }
+            first = NO;
+        }
+        [self->_sourceSurface removeFromSuperview];
+        self->_sourceSurface = nil;
+        self->_sourcePixels = nil;
+    });
 }
 
 + (void)dismissInContainer:(UIView*)container {
@@ -719,17 +715,17 @@ static void BHTExtendBandMargin(UIView* view, UIImage* image, CGRect rect) {
 
 - (void)checkLayout:(CADisplayLink*)link {
     UIScrollView* list = _revealAnchor.scrollView;
-    if (!list && !_deadline) return;
-    if (!list || list.window != self.window || list.tracking || list.dragging || list.decelerating) {
+    if (!self.window || (list && (list.window != self.window || list.tracking || list.dragging || list.decelerating))) {
         [self removeFromSuperview];
         return;
     }
     CGFloat oldOffset = list.contentOffset.y;
     [_revealAnchor restore];
+    if (_pendingContent && self.layer.presentationLayer) [self captureDestinationPixels];
     if (!_deadline) return; // Keep the live feed anchored during the slide as well.
     NSMutableArray<CALayer*>* outgoing = [NSMutableArray array];
     BHTFindOutgoingLayers(list, list, outgoing);
-    BOOL moving = outgoing.count || fabs(list.contentOffset.y - oldOffset) >= 0.5 || BHTFeedIsAnimating(list.layer);
+    BOOL moving = outgoing.count || fabs(list.contentOffset.y - oldOffset) >= 0.5 || BHTFeedIsAnimating(list.layer, nil);
     _stableFrames = moving ? 0 : _stableFrames + 1;
     if (_stableFrames >= 2 || CACurrentMediaTime() >= _deadline) [self removeFromSuperview];
 }
@@ -740,6 +736,7 @@ static void BHTExtendBandMargin(UIView* view, UIImage* image, CGRect rect) {
         [_settleLink invalidate];
         _settleLink = nil;
         _revealAnchor = nil;
+        _pendingContent = nil;
     }
 }
 @end
