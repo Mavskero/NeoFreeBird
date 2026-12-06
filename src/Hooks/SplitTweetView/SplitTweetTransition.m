@@ -64,6 +64,7 @@ void BHTFlushSplitColumnView(UIView* rootView) {
 @property (nonatomic, weak) UIWindow* window;
 @property (nonatomic, copy) NSIndexPath* indexPath;
 @property (nonatomic) CGFloat screenY;
+@property (nonatomic) CGFloat listWidth;
 @property (nonatomic, readwrite) CFTimeInterval capturedAt;
 @property (nonatomic) NSInteger sectionCount;
 @property (nonatomic) NSInteger itemCount;
@@ -106,6 +107,7 @@ void BHTFlushSplitColumnView(UIView* rootView) {
     anchor.scrollView = list;
     anchor.window = list.window;
     anchor.indexPath = indexPath;
+    anchor.listWidth = CGRectGetWidth(list.bounds);
     anchor.screenY = CGRectGetMinY([cell convertRect:cell.bounds toView:list.window]);
     anchor.capturedAt = CACurrentMediaTime();
     anchor.sectionCount = sections;
@@ -225,6 +227,28 @@ void BHTFlushSplitColumnView(UIView* rootView) {
     return CGRectNull;
 }
 
+// Width invalidation can update the cell body before UIKit discards its
+// cached row height. Ask for current metrics before capturing either the
+// following row or the footer, then restore the tap against the new geometry.
+- (void)resolveResizedRows {
+    UIScrollView* list = self.scrollView;
+    if (!list.window || fabs(list.bounds.size.width - self.listWidth) < 0.5) return;
+    BHTPerformWithoutAnimation(^{
+        if ([list isKindOfClass:UITableView.class]) {
+            UITableView* table = (UITableView*)list;
+            if (table.hasUncommittedUpdates) return;
+            [table beginUpdates];
+            [table endUpdates];
+        } else if ([list isKindOfClass:UICollectionView.class]) {
+            UICollectionView* collection = (UICollectionView*)list;
+            if (collection.hasUncommittedUpdates) return;
+            [collection.collectionViewLayout invalidateLayout];
+        }
+        [list layoutIfNeeded];
+        [self restore];
+    });
+}
+
 - (void)restore {
     UIScrollView* list = self.scrollView;
     if (self.restoring || !self.window || list.window != self.window || list.tracking || list.dragging || list.decelerating) return;
@@ -279,21 +303,81 @@ static BOOL BHTMovesRowContent(CAAnimation* animation) {
            [path hasPrefix:@"transform"] || [path isEqualToString:@"opacity"];
 }
 
-static BOOL BHTFeedIsAnimating(UIView* view) {
-    if (view.hidden) return NO;
-    for (NSString* key in view.layer.animationKeys) {
-        if (BHTMovesRowContent([view.layer animationForKey:key])) return YES;
+// A table can still host the outgoing cell (or a UIKit snapshot of it) after
+// it has installed the current cell for that index path. Neither belongs in
+// the narrow endpoint. Stay inside the timeline, leaving nested lists alone.
+static BOOL BHTOutgoingRow(UIView* view, UIScrollView* list) {
+    if ([list isKindOfClass:UITableView.class] && [view isKindOfClass:UITableViewCell.class]) {
+        UITableView* table = (UITableView*)list;
+        NSIndexPath* path = [table indexPathForCell:(UITableViewCell*)view];
+        return !path || [table cellForRowAtIndexPath:path] != view;
     }
-    // Outgoing cells and snapshots can be siblings of the selected cell.
-    for (UIView* child in view.subviews) {
-        if (view.clipsToBounds && !CGRectIntersectsRect(child.frame, view.bounds)) continue;
+    if ([list isKindOfClass:UICollectionView.class] && [view isKindOfClass:UICollectionViewCell.class]) {
+        UICollectionView* collection = (UICollectionView*)list;
+        NSIndexPath* path = [collection indexPathForCell:(UICollectionViewCell*)view];
+        return !path || [collection cellForItemAtIndexPath:path] != view;
+    }
+    return NO;
+}
+
+static void BHTFindOutgoingLayers(UIView* view, UIScrollView* list, NSMutableArray<CALayer*>* outgoing) {
+    if (!view || view.hidden || view.alpha < 0.01) return;
+    if (view != list && [view isKindOfClass:UIScrollView.class]) return;
+    static Class replicant, snapshot;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        replicant = NSClassFromString(@"_UIReplicantView");
+        snapshot = NSClassFromString(@"_UISnapshotView");
+    });
+    BOOL obsolete = BHTOutgoingRow(view, list) || [view isKindOfClass:replicant] || [view isKindOfClass:snapshot];
+    if (obsolete || view.clipsToBounds) {
+        if (!CGRectIntersectsRect([view convertRect:view.bounds toView:list], list.bounds)) return;
+        if (obsolete) {
+            if (!view.layer.hidden) [outgoing addObject:view.layer];
+            return;
+        }
+    }
+    for (UIView* child in view.subviews) BHTFindOutgoingLayers(child, list, outgoing);
+}
+
+static BOOL BHTFeedIsAnimating(CALayer* layer) {
+    if (layer.hidden) return NO;
+    for (NSString* key in layer.animationKeys) {
+        if (BHTMovesRowContent([layer animationForKey:key])) return YES;
+    }
+    if (layer.opacity < 0.01) return NO;
+    // Text and action bars can move on standalone layers without animating
+    // their owning views.
+    for (CALayer* child in layer.sublayers) {
+        if (layer.masksToBounds && !CGRectIntersectsRect(child.frame, layer.bounds)) continue;
         if (BHTFeedIsAnimating(child)) return YES;
     }
     return NO;
 }
 
-// Render each endpoint once. All visible bands share the same two images.
-static UIImage* BHTColumnImage(UIView* content, UIColor* background, BOOL updated) {
+// When row layers are still moving, rasterize their shared viewport at its
+// model positions. Snapshot the surrounding UIKit chrome normally so glass
+// bars keep their blur. The surface exists only for the synchronous readback.
+static CALayer* BHTModelViewport(UIScrollView* list, UIColor* background, UIGraphicsImageRendererFormat* format) {
+    if (!list || CGRectIsEmpty(list.bounds) || !BHTFeedIsAnimating(list.layer)) return nil;
+    UIGraphicsImageRenderer* renderer = [[UIGraphicsImageRenderer alloc] initWithSize:list.bounds.size format:format];
+    UIImage* image = [renderer imageWithActions:^(UIGraphicsImageRendererContext* context) {
+        [background setFill];
+        UIRectFill((CGRect){CGPointZero, list.bounds.size});
+        CGContextTranslateCTM(context.CGContext, -list.bounds.origin.x, -list.bounds.origin.y);
+        [list.layer renderInContext:context.CGContext];
+    }];
+    CALayer* surface = [CALayer layer];
+    surface.frame = list.bounds;
+    surface.contentsScale = image.scale;
+    surface.contents = (__bridge id)image.CGImage;
+    return surface;
+}
+
+// Wide pixels come from the screen the user actually tapped. Narrow pixels
+// come from the laid-out hierarchy with outgoing rows excluded. UIKit's
+// compositor also preserves material-backed bars and media surfaces.
+static UIImage* BHTColumnImage(UIView* content, UIColor* background, BOOL updated, UIScrollView* list) {
     UIGraphicsImageRendererFormat* format = [UIGraphicsImageRendererFormat preferredFormat];
     format.scale = content.window.screen.scale;
     format.opaque = YES;
@@ -303,12 +387,30 @@ static UIImage* BHTColumnImage(UIView* content, UIColor* background, BOOL update
         CGRect rect = (CGRect){CGPointZero, content.bounds.size};
         [background setFill];
         UIRectFill(rect);
-        // A no-animation transaction can still have the old compositor surface.
-        BOOL pendingLayout = updated && (!UIView.areAnimationsEnabled || CATransaction.disableActions);
-        if (pendingLayout || ![content drawViewHierarchyInRect:rect afterScreenUpdates:updated]) {
-            [background setFill];
-            UIRectFill(rect);
-            [content.layer renderInContext:context.CGContext];
+        if (!updated) {
+            if (![content drawViewHierarchyInRect:rect afterScreenUpdates:NO]) [content.layer renderInContext:context.CGContext];
+            return;
+        }
+        NSMutableArray<CALayer*>* outgoing = [NSMutableArray array];
+        BHTFindOutgoingLayers(list, list, outgoing);
+        __block CALayer* modelViewport = nil;
+        @try {
+            BHTPerformWithoutAnimation(^{
+                for (CALayer* layer in outgoing) layer.hidden = YES;
+                modelViewport = BHTModelViewport(list, background, format);
+                if (modelViewport) [list.layer addSublayer:modelViewport];
+            });
+            BOOL pendingLayout = !UIView.areAnimationsEnabled || CATransaction.disableActions;
+            if (pendingLayout || ![content drawViewHierarchyInRect:rect afterScreenUpdates:YES]) {
+                [background setFill];
+                UIRectFill(rect);
+                [content.layer renderInContext:context.CGContext];
+            }
+        } @finally {
+            BHTPerformWithoutAnimation(^{
+                [modelViewport removeFromSuperlayer];
+                for (CALayer* layer in outgoing) layer.hidden = NO;
+            });
         }
     }];
 }
@@ -393,7 +495,7 @@ static NSDictionary<NSIndexPath*, NSValue*>* BHTReflowStops(UIScrollView* list, 
         NSIndexPath* path = [list isKindOfClass:UITableView.class]
             ? [(UITableView*)list indexPathForCell:(UITableViewCell*)cell]
             : [(UICollectionView*)list indexPathForCell:(UICollectionViewCell*)cell];
-        if (!path) continue;
+        if (!path || BHTOutgoingRow(cell, list)) continue;
         CGRect row = [cell convertRect:cell.bounds toView:content];
         CGFloat origin = CGRectGetMinY(content.bounds);
         tops[[path indexPathByAddingIndex:0]] = [NSValue valueWithCGPoint:CGPointMake(NAN, CGRectGetMinY(row) - origin)];
@@ -522,7 +624,7 @@ static void BHTExtendBandMargin(UIView* view, UIImage* image, CGRect rect) {
     cover.accessibilityElementsHidden = YES;
     UIColor* background = anchor.scrollView.backgroundColor ?: content.backgroundColor;
     cover.backgroundColor = background && CGColorGetAlpha(background.CGColor) == 1 ? background : UIColor.systemBackgroundColor;
-    cover->_wide = BHTColumnImage(content, cover.backgroundColor, NO);
+    cover->_wide = BHTColumnImage(content, cover.backgroundColor, NO, anchor.scrollView);
     UIImageView* initial = [[UIImageView alloc] initWithImage:cover->_wide];
     [cover addSubview:initial];
     cover->_wideStops = BHTReflowStops(anchor.scrollView, content);
@@ -546,7 +648,8 @@ static void BHTExtendBandMargin(UIView* view, UIImage* image, CGRect rect) {
         [self removeFromSuperview];
         return;
     }
-    UIImage* narrow = BHTColumnImage(content, self.backgroundColor, YES);
+    [anchor resolveResizedRows];
+    UIImage* narrow = BHTColumnImage(content, self.backgroundColor, YES, anchor.scrollView);
     NSDictionary* narrowStops = BHTReflowStops(anchor.scrollView, content);
     UIView* cell = [anchor currentCell];
     UIView* landmark = _landmarkClass ? BHTFirstVisibleLandmark(cell, _landmarkClass) : cell;
@@ -608,7 +711,9 @@ static void BHTExtendBandMargin(UIView* view, UIImage* image, CGRect rect) {
         [self removeFromSuperview];
         return;
     }
-    _deadline = CACurrentMediaTime() + 0.35;
+    // Bound the wait for a continuously changing feed. A normal layout
+    // hands off immediately after two clean display frames.
+    _deadline = CACurrentMediaTime() + 1.0;
     if (!_settleLink) [self removeFromSuperview];
 }
 
@@ -622,7 +727,9 @@ static void BHTExtendBandMargin(UIView* view, UIImage* image, CGRect rect) {
     CGFloat oldOffset = list.contentOffset.y;
     [_revealAnchor restore];
     if (!_deadline) return; // Keep the live feed anchored during the slide as well.
-    BOOL moving = fabs(list.contentOffset.y - oldOffset) >= 0.5 || BHTFeedIsAnimating(list);
+    NSMutableArray<CALayer*>* outgoing = [NSMutableArray array];
+    BHTFindOutgoingLayers(list, list, outgoing);
+    BOOL moving = outgoing.count || fabs(list.contentOffset.y - oldOffset) >= 0.5 || BHTFeedIsAnimating(list.layer);
     _stableFrames = moving ? 0 : _stableFrames + 1;
     if (_stableFrames >= 2 || CACurrentMediaTime() >= _deadline) [self removeFromSuperview];
 }

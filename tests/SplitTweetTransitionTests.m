@@ -128,6 +128,9 @@ BOOL NFBBackGestureReplacesSplitClose(void) {
 @property (nonatomic, strong) NSIndexPath* savedTopIndexPath;
 @property (nonatomic) CGFloat savedTopDelta;
 @property (nonatomic) NSInteger asyncTimerFireCount;
+@property (nonatomic, weak) UITableViewCell* outgoingRow;
+@property (nonatomic, weak) CALayer* outgoingFooter;
+@property (nonatomic) BOOL injectOutgoingRow;
 @property (nonatomic, strong) NSMutableDictionary<NSNumber*, NSNumber*>* cachedHeights;
 @end
 
@@ -215,6 +218,11 @@ BOOL NFBBackGestureReplacesSplitClose(void) {
     NSIndexPath* saved = self.savedTopIndexPath;
     CGFloat delta = self.savedTopDelta;
     self.savedTopIndexPath = nil;
+    // The table's first pass can use a cached wide row height while the
+    // body has already wrapped. The next height query has the narrow metrics.
+    if (self.injectOutgoingRow) {
+        self.cachedHeights[@20] = @([MockStatusCell heightForText:[self textForRow:20] width:850]);
+    }
     [self.tableView reloadData];
     // Mirror TFNDataViewController -restoreScrollPosition: restoring top cell (NOT tapped cell).
     if (saved && saved.row < self.rowCount) {
@@ -222,6 +230,48 @@ BOOL NFBBackGestureReplacesSplitClose(void) {
         CGPoint offset = self.tableView.contentOffset;
         offset.y = MAX(-self.tableView.adjustedContentInset.top, rect.origin.y - delta);
         [self.tableView setContentOffset:offset animated:NO];
+    }
+    if (self.injectOutgoingRow) {
+        self.injectOutgoingRow = NO;
+        NSIndexPath* tapped = [NSIndexPath indexPathForRow:20 inSection:0];
+        [self.tableView layoutIfNeeded];
+        [self.cachedHeights removeObjectForKey:@20];
+        MockStatusCell* row = [self.tableView cellForRowAtIndexPath:tapped];
+        // An outgoing row can outlive its index path. Place the old author,
+        // body and footer over the following post before the endpoint is read.
+        MockStatusCell* outgoing = [[MockStatusCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
+        outgoing.bodyLabel.text = row.bodyLabel.text;
+        outgoing.avatar.backgroundColor = UIColor.magentaColor;
+        outgoing.backgroundColor = UIColor.systemBackgroundColor;
+        outgoing.frame = CGRectOffset([self.tableView rectForRowAtIndexPath:tapped], 0,
+                                      CGRectGetHeight([self.tableView rectForRowAtIndexPath:tapped]));
+        [outgoing applyMetricsWidth:self.cachedLayoutWidth];
+        [self.tableView addSubview:outgoing];
+        self.outgoingRow = outgoing;
+        // A footer can also be fading out in the compositor after its model
+        // layer is transparent. It has no corresponding UIView.
+        CALayer* footer = [CALayer layer];
+        footer.frame = CGRectMake(16, CGRectGetMinY(outgoing.frame) + 7, 170, 12);
+        footer.backgroundColor = UIColor.orangeColor.CGColor;
+        footer.opacity = 0;
+        [self.tableView.layer addSublayer:footer];
+        CABasicAnimation* fade = [CABasicAnimation animationWithKeyPath:@"opacity"];
+        fade.fromValue = @1;
+        fade.toValue = @0;
+        fade.duration = 0.96;
+        [footer addAnimation:fade forKey:@"departingFooter"];
+        self.outgoingFooter = footer;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+            [footer removeFromSuperlayer];
+        });
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 800 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+            [UIView performWithoutAnimation:^{
+                [self.tableView beginUpdates];
+                [self.tableView endUpdates];
+                [self.tableView layoutIfNeeded];
+            }];
+            [outgoing removeFromSuperview];
+        });
     }
 }
 
@@ -618,7 +668,10 @@ BOOL NFBBackGestureReplacesSplitClose(void) {
         self.maxDetailOvershoot = 0;
         self.startedAt = CACurrentMediaTime();
         BHTTweetOpenTrace* trace = [[BHTTweetOpenTrace alloc] initWithTapTime:self.startedAt routeTime:self.startedAt];
+        self.activeFeed.injectOutgoingRow = YES;
         [self.host setDetailVisible:YES animated:YES completion:nil];
+        [self record:@"outgoing_row_present_when_narrow_capture_was_taken"
+              passed:self.activeFeed.outgoingRow.window != nil extra:nil];
         [self record:@"core_text_post_opens_in_detail_column"
               passed:((MockStatusCell*)cell).coreTextBody.textModel != nil && self.host.detailVisible && self.cover != nil
                extra:nil];
@@ -661,7 +714,8 @@ BOOL NFBBackGestureReplacesSplitClose(void) {
             [self.activeFeed.tableView setContentOffset:offset animated:NO];
             self.injectedLateLayout = YES;
         }
-        if (!cover && self.duplicateHeader.superview) self.exposedDuplicateFrames++;
+        if (!cover && (self.duplicateHeader.superview || self.activeFeed.outgoingRow.superview ||
+                       [self.activeFeed.outgoingFooter.presentationLayer opacity] > 0.03)) self.exposedDuplicateFrames++;
         CALayer* layer = self.host.detail.view.layer.presentationLayer;
         CGFloat restingDetailX = CGRectGetMaxX(self.host.content.view.frame) + CGRectGetWidth(self.host.divider.bounds);
         if (layer) {
