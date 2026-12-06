@@ -1,4 +1,5 @@
 #import "SplitTweetTransition.h"
+#import <CoreText/CoreText.h>
 #import <QuartzCore/QuartzCore.h>
 #import <math.h>
 #import <objc/message.h>
@@ -318,6 +319,23 @@ static UIImage* BHTColumnImage(UIView* content, UIColor* background, BOOL update
 - (NSAttributedString*)attributedString;
 @end
 
+// X uses raw CTParagraphStyle objects under the same key as NSParagraphStyle.
+// Only pass known font and paragraph attributes into the Core Text measurement.
+static NSAttributedString* BHTTextLayoutMetrics(NSAttributedString* text, UIFont* fallbackFont) {
+    NSMutableAttributedString* metrics = [[NSMutableAttributedString alloc] initWithString:text.string];
+    [text enumerateAttributesInRange:NSMakeRange(0, text.length) options:0 usingBlock:^(NSDictionary* attrs, NSRange range, BOOL* stop) {
+        UIFont* font = attrs[NSFontAttributeName];
+        if (![font isKindOfClass:UIFont.class]) font = fallbackFont;
+        if (font) [metrics addAttribute:NSFontAttributeName value:font range:range];
+        id style = attrs[NSParagraphStyleAttributeName];
+        if ([style isKindOfClass:NSParagraphStyle.class] ||
+            (style && CFGetTypeID((__bridge CFTypeRef)style) == CTParagraphStyleGetTypeID())) {
+            [metrics addAttribute:NSParagraphStyleAttributeName value:style range:range];
+        }
+    }];
+    return metrics;
+}
+
 // Match the trailing line by its text end. A word moving to a new line can
 // have a very different horizontal displacement from the avatar in the same row.
 static CGPoint BHTTrailingLine(UIView* body, UIView* content) {
@@ -332,31 +350,37 @@ static CGPoint BHTTrailingLine(UIView* body, UIView* content) {
     }
     if (!text && label.text) text = [[NSAttributedString alloc] initWithString:label.text];
     if (![text isKindOfClass:NSAttributedString.class] || !text.length) return CGPointMake(NAN, NAN);
-    NSTextStorage* storage = [[NSTextStorage alloc] initWithAttributedString:text];
-    if (label) {
-        [text enumerateAttribute:NSFontAttributeName inRange:NSMakeRange(0, text.length) options:0
-                      usingBlock:^(UIFont* font, NSRange range, BOOL* stop) {
-            if (!font) [storage addAttribute:NSFontAttributeName value:label.font range:range];
-        }];
+    CGRect bounds = label ? [label textRectForBounds:label.bounds limitedToNumberOfLines:label.numberOfLines] : textView.bounds;
+    if (CGRectIsEmpty(bounds) || !isfinite(bounds.size.width) || !isfinite(bounds.size.height)) return CGPointMake(NAN, NAN);
+
+    // Inline attachments need the app's renderer. The row and body edges
+    // still animate when there is no reliable last-line landmark.
+    if ([text.string rangeOfString:@"\uFFFC"].location != NSNotFound) return CGPointMake(NAN, NAN);
+    NSAttributedString* metrics = BHTTextLayoutMetrics(text, label.font);
+    CGFloat height = CGRectGetHeight(bounds) + 1;
+    CGPathRef box = CGPathCreateWithRect(CGRectMake(0, 0, bounds.size.width, height), NULL);
+    CTFramesetterRef setter = CTFramesetterCreateWithAttributedString((__bridge CFAttributedStringRef)metrics);
+    CTFrameRef frame = CTFramesetterCreateFrame(setter, CFRangeMake(0, 0), box, NULL);
+    CGPathRelease(box);
+    CFRelease(setter);
+    if (!frame) return CGPointMake(NAN, NAN);
+    CFArrayRef lines = CTFrameGetLines(frame);
+    CFIndex count = CFArrayGetCount(lines);
+    CGPoint end = CGPointMake(NAN, NAN);
+    if (count > 1 && (!label.numberOfLines || count <= label.numberOfLines) &&
+        CTFrameGetVisibleStringRange(frame).length == (CFIndex)text.length) {
+        CGPoint origin;
+        CTFrameGetLineOrigins(frame, CFRangeMake(count - 1, 1), &origin);
+        CTLineRef last = CFArrayGetValueAtIndex(lines, count - 1);
+        CGFloat ascent, descent;
+        CGFloat width = CTLineGetTypographicBounds(last, &ascent, &descent, NULL);
+        CGFloat baseline = height - origin.y;
+        if (width > 0 && fabs(baseline + descent - bounds.size.height) <= (ascent + descent) / 2) {
+            end = CGPointMake(CGRectGetMinX(bounds) + origin.x + width, CGRectGetMinY(bounds) + baseline - ascent);
+        }
     }
-    NSLayoutManager* layout = [NSLayoutManager new];
-    [storage addLayoutManager:layout];
-    CGRect bounds = textView.bounds;
-    if (label) bounds = [label textRectForBounds:bounds limitedToNumberOfLines:label.numberOfLines];
-    NSTextContainer* container = [[NSTextContainer alloc] initWithSize:CGSizeMake(CGRectGetWidth(bounds), CGRectGetHeight(bounds) + 1)];
-    container.lineFragmentPadding = 0;
-    container.maximumNumberOfLines = label.numberOfLines;
-    if (label) container.lineBreakMode = label.lineBreakMode;
-    [layout addTextContainer:container];
-    NSRange visible = [layout glyphRangeForTextContainer:container];
-    if (!visible.length) return CGPointMake(NAN, NAN);
-    NSRange lastLine;
-    CGRect last = [layout lineFragmentUsedRectForGlyphAtIndex:NSMaxRange(visible) - 1 effectiveRange:&lastLine];
-    if (!lastLine.location || CGRectIsEmpty(last) || NSMaxRange(visible) != layout.numberOfGlyphs ||
-        fabs(CGRectGetMaxY(last) - CGRectGetHeight(bounds)) > CGRectGetHeight(last) * 0.5) {
-        return CGPointMake(NAN, NAN);
-    }
-    CGPoint end = CGPointMake(CGRectGetMinX(bounds) + CGRectGetMaxX(last), CGRectGetMinY(bounds) + CGRectGetMinY(last));
+    CFRelease(frame);
+    if (!isfinite(end.y)) return end;
     return [textView convertPoint:end toView:content];
 }
 

@@ -1,3 +1,4 @@
+#import <CoreText/CoreText.h>
 #import <QuartzCore/QuartzCore.h>
 #import "Hooks/SplitTweetView/SplitTweetView.h"
 
@@ -41,9 +42,20 @@ BOOL NFBBackGestureReplacesSplitClose(void) {
 @implementation TFNAvatarImageView
 @end
 
+@implementation TFNAttributedTextModel
+@end
+
+@interface TFNAttributedTextView ()
+@property (nonatomic, strong) id textModel;
+@end
+
+@implementation TFNAttributedTextView
+@end
+
 @interface MockStatusCell : UITableViewCell
 @property (nonatomic, strong) TFNAvatarImageView* avatar;
 @property (nonatomic, strong) UILabel* bodyLabel;
+@property (nonatomic, strong) TFNAttributedTextView* coreTextBody;
 @property (nonatomic, strong) CALayer* mediaCardLayer;
 @property (nonatomic) CGFloat appliedMetricsWidth;
 @property (nonatomic) CGFloat requiredHeightForAppliedWidth;
@@ -61,7 +73,13 @@ BOOL NFBBackGestureReplacesSplitClose(void) {
         _bodyLabel = [UILabel new];
         _bodyLabel.numberOfLines = 0;
         _bodyLabel.font = [UIFont systemFontOfSize:20];
-        [self.contentView addSubview:_bodyLabel];
+        if ([reuseIdentifier isEqualToString:@"core-text-status"]) {
+            _coreTextBody = [TFNAttributedTextView new];
+            [self.contentView addSubview:_coreTextBody];
+            [_coreTextBody addSubview:_bodyLabel];
+        } else {
+            [self.contentView addSubview:_bodyLabel];
+        }
         _mediaCardLayer = [CALayer layer];
         _mediaCardLayer.backgroundColor = [UIColor.systemBlueColor colorWithAlphaComponent:0.18].CGColor;
         _mediaCardLayer.cornerRadius = 8.0;
@@ -86,10 +104,16 @@ BOOL NFBBackGestureReplacesSplitClose(void) {
     self.requiredHeightForAppliedWidth = ceil(fit.height) + 28.0 + 44.0;
     CGFloat avatarX = MAX(0, (width - 620) / 2.0) + 12;
     self.avatar.frame = CGRectMake(avatarX, 10, 36, 36);
-    self.bodyLabel.frame = CGRectMake(avatarX + 48, 14, contentWidth, ceil(fit.height));
+    CGRect bodyFrame = CGRectMake(avatarX + 48, 14, contentWidth, ceil(fit.height));
+    if (self.coreTextBody) {
+        self.coreTextBody.frame = bodyFrame;
+        self.bodyLabel.frame = self.coreTextBody.bounds;
+    } else {
+        self.bodyLabel.frame = bodyFrame;
+    }
     // Non-view CALayer sublayer: changes to frame/bounds animate implicitly for 0.25s
     // unless CATransaction.disableActions is YES.
-    self.mediaCardLayer.frame = CGRectMake(22.0, CGRectGetMaxY(self.bodyLabel.frame) + 8.0, contentWidth, 30.0);
+    self.mediaCardLayer.frame = CGRectMake(22.0, CGRectGetMaxY(bodyFrame) + 8.0, contentWidth, 30.0);
 }
 
 @end
@@ -215,8 +239,9 @@ BOOL NFBBackGestureReplacesSplitClose(void) {
 }
 
 - (UITableViewCell*)tableView:(UITableView*)tableView cellForRowAtIndexPath:(NSIndexPath*)indexPath {
-    MockStatusCell* cell = [tableView dequeueReusableCellWithIdentifier:@"status"];
-    if (!cell) cell = [[MockStatusCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:@"status"];
+    NSString* identifier = indexPath.row == 20 ? @"core-text-status" : @"status";
+    MockStatusCell* cell = [tableView dequeueReusableCellWithIdentifier:identifier];
+    if (!cell) cell = [[MockStatusCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:identifier];
     cell.bodyLabel.text = [self textForRow:indexPath.row];
     if (indexPath.row == 20) {
         NSMutableAttributedString* marked = [[NSMutableAttributedString alloc] initWithString:cell.bodyLabel.text];
@@ -224,6 +249,15 @@ BOOL NFBBackGestureReplacesSplitClose(void) {
         NSRange suffix = [cell.bodyLabel.text rangeOfString:@"42000" options:NSBackwardsSearch];
         [marked addAttribute:NSForegroundColorAttributeName value:UIColor.greenColor range:suffix];
         cell.bodyLabel.attributedText = marked;
+        // X renders this model with Core Text. Its paragraph style shares the
+        // UIKit attribute key but does not implement NSParagraphStyle methods.
+        NSRange all = NSMakeRange(0, marked.length);
+        [marked addAttribute:(__bridge NSString*)kCTParagraphStyleAttributeName
+                       value:CFBridgingRelease(CTParagraphStyleCreate(NULL, 0)) range:all];
+        [marked addAttribute:NSFontAttributeName value:cell.bodyLabel.font range:all];
+        TFNAttributedTextModel* model = [TFNAttributedTextModel new];
+        model.attributedString = marked;
+        cell.coreTextBody.textModel = model;
     }
     cell.avatar.backgroundColor = indexPath.row == 20 ? UIColor.magentaColor : UIColor.darkGrayColor;
     CGFloat width = self.cachedLayoutWidth > 0 ? self.cachedLayoutWidth : CGRectGetWidth(tableView.bounds);
@@ -585,6 +619,9 @@ BOOL NFBBackGestureReplacesSplitClose(void) {
         self.startedAt = CACurrentMediaTime();
         BHTTweetOpenTrace* trace = [[BHTTweetOpenTrace alloc] initWithTapTime:self.startedAt routeTime:self.startedAt];
         [self.host setDetailVisible:YES animated:YES completion:nil];
+        [self record:@"core_text_post_opens_in_detail_column"
+              passed:((MockStatusCell*)cell).coreTextBody.textModel != nil && self.host.detailVisible && self.cover != nil
+               extra:nil];
         [trace observeFirstFrameOfView:self.host.detail.view];
         objc_setAssociatedObject(self.host.detail, @selector(frame:), trace, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         // Inspect immediately after setDetailVisible: returns (Frame 0, before CA commit!)
