@@ -93,6 +93,7 @@
              fromPrimary:(UINavigationController*)primary;
 - (void)scheduleUpdate;
 - (void)discardHiddenDetail;
+- (void)closeDetail:(id)sender;
 @end
 
 @class HFSensitiveTweetBlurredInterstitialView;

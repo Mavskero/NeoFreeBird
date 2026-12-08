@@ -41,7 +41,7 @@
 #import "Core/BHTBundle.h"
 #import "Core/BHTSettings.h"
 #import "Hooks/BackGesture/BackGestureWidth.h"
-#import "Padlock/AuthViewController.h"
+#import "Hooks/SplitTweetView/SplitTweetView.h"
 
 static NSString* const NFBBackGestureKey = @"android_back_gesture";
 static NSString* const NFBBackGestureSidesKey = @"android_back_gesture_sides";
@@ -65,7 +65,7 @@ typedef NS_ENUM(NSInteger, NFBBackAction) {
     NFBBackActionAttemptDismiss,
     NFBBackActionPop,
     NFBBackActionPopToPage,
-    NFBBackActionSplitPop,
+    NFBBackActionSplitBack,
     NFBBackActionCloseSplit,
     NFBBackActionRefreshHome,
     NFBBackActionBackButton,
@@ -130,38 +130,37 @@ static BOOL NFBHaptics(void) {
 
 #pragma mark - The tweet split column (SplitTweetView)
 
-// SplitTweetView keeps a BHTSplitTweetState on its host / X's split controller.
-extern id BHTTweetState(id object);
-
-// The state of a tweet open in the split column of this window, or nil.
-static id NFBOpenSplit(UIWindow* window) {
-    UIViewController* root = window.rootViewController;
-    UIViewController* owner = NFBFindController(root, NSClassFromString(@"BHTSplitTweetHostController"), 0)
-                                  ?: NFBFindController(root, NSClassFromString(@"T1AppSplitViewController"), 0);
-    id state = owner != nil ? BHTTweetState(owner) : nil;
-    if (state == nil) return nil;
-    @try {
-        if (![[state valueForKey:@"active"] boolValue] || [[state valueForKey:@"collapsed"] boolValue]) return nil;
-        UINavigationController* detail = [state valueForKey:@"detail"];
-        if (![detail isKindOfClass:UINavigationController.class] || !detail.isViewLoaded ||
-            detail.view.window != window || !NFBViewVisible(detail.view)) {
-            return nil;
-        }
-    } @catch (__unused NSException* exception) {
-        return nil;
+// Cached tabs can retain several hosts. Only the state whose detail is on
+// screen owns back, even when an earlier host has no open conversation.
+static BHTSplitTweetState* NFBVisibleSplit(UIViewController* controller, UIWindow* window) {
+    if (!controller || controller.viewIfLoaded.window != window || controller.view.hidden) return nil;
+    BHTSplitTweetState* state = BHTTweetState(controller);
+    if (state.active && !state.collapsed) {
+        UIView* detail = state.detail.viewIfLoaded;
+        if (detail.window == window && NFBViewVisible(detail) &&
+            CGRectIntersectsRect(window.bounds, [detail convertRect:detail.bounds toView:window])) return state;
     }
-    return state;
+    for (UIViewController* child in controller.childViewControllers.reverseObjectEnumerator) {
+        BHTSplitTweetState* visible = NFBVisibleSplit(child, window);
+        if (visible) return visible;
+    }
+    return nil;
 }
 
-static UINavigationController* NFBSplitDetail(id state) {
-    return [state valueForKey:@"detail"];
+static BHTSplitTweetState* NFBOpenSplit(UIWindow* window) {
+    return NFBVisibleSplit(window.rootViewController, window);
 }
 
 // Where the split column starts, in window coordinates (NAN without one).
 static CGFloat NFBSplitDividerX(UIWindow* window) {
-    id state = NFBOpenSplit(window);
-    if (state == nil) return NAN;
-    UIView* detail = NFBSplitDetail(state).view;
+    BHTSplitTweetState* state = NFBOpenSplit(window);
+    if (!state) return NAN;
+    UIView* detail = state.detail.view;
+    if (state.glassHost.columnAnimator) {
+        CALayer* presented = detail.layer.presentationLayer;
+        CALayer* host = window.layer.presentationLayer;
+        if (presented && host) return CGRectGetMinX([presented convertRect:presented.bounds toLayer:host]);
+    }
     return CGRectGetMinX([detail convertRect:detail.bounds toView:window]);
 }
 
@@ -673,7 +672,6 @@ static void (^NFBTouchCountChanged)(void);
 @end
 
 @interface NFBBackCoordinator : NSObject <UIGestureRecognizerDelegate>
-@property (nonatomic, weak) UIWindow* plannedWindow;
 @property (nonatomic, strong) NFBBackArrowView* arrow;
 @property (nonatomic, strong) UIImpactFeedbackGenerator* haptic;
 @property (nonatomic, strong) UIImpactFeedbackGenerator* refreshHaptic;
@@ -790,8 +788,9 @@ static void (^NFBTouchCountChanged)(void);
 
     // 1. keyboard
     if (self.keyboardShown) {
+        // Keyboard notifications span windows and can outlive the reply field.
         UIResponder* responder = NFBSend(window, @"firstResponder");
-        if (responder == nil || [responder conformsToProtocol:@protocol(UITextInput)]) {
+        if ([responder conformsToProtocol:@protocol(UIKeyInput)] || responder.inputView != nil) {
             *target = responder;
             return NFBBackActionKeyboard;
         }
@@ -817,16 +816,10 @@ static void (^NFBTouchCountChanged)(void);
     }
 
     // 4. a tweet in the split column
-    id split = NFBOpenSplit(window);
-    if (split != nil) {
-        UINavigationController* detail = NFBSplitDetail(split);
-        if (!fromLeft && !fromDivider && detail.viewControllers.count > 1 && detail.transitionCoordinator == nil &&
-            !detail.topViewController.navigationItem.hidesBackButton) {
-            *target = detail;
-            return NFBBackActionSplitPop;
-        }
+    BHTSplitTweetState* split = NFBOpenSplit(window);
+    if (split) {
         *target = split;
-        return NFBBackActionCloseSplit;
+        return fromLeft || fromDivider ? NFBBackActionCloseSplit : NFBBackActionSplitBack;
     }
 
     // 5. previous page
@@ -881,6 +874,30 @@ static void (^NFBTouchCountChanged)(void);
     return NFBBackActionNone;
 }
 
+// A right-edge swipe during a reply push/pop belongs to this conversation.
+// Let UIKit finish changing the stack before deciding which page is left.
+- (void)goBackInSplit:(BHTSplitTweetState*)split window:(UIWindow*)window {
+    UINavigationController* detail = split.detail;
+    if (detail.transitionCoordinator) {
+        UIViewController* page = detail.topViewController;
+        UIViewController* conversation = split.conversation;
+        [detail.transitionCoordinator animateAlongsideTransition:nil completion:^(__unused id<UIViewControllerTransitionCoordinatorContext> context) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                id current = nil;
+                if (split.conversation != conversation || detail.topViewController != page || detail.transitionCoordinator) return;
+                NFBBackAction action = [self actionForWindow:window fromLeft:NO fromDivider:NO target:&current];
+                if (action == NFBBackActionSplitBack && current == split) [self goBackInSplit:split window:window];
+            });
+        }];
+        return;
+    }
+    if (detail.viewControllers.count > 1) {
+        [detail popViewControllerAnimated:YES];
+    } else {
+        [split closeDetail:nil];
+    }
+}
+
 - (void)performAction:(NFBBackAction)action target:(id)target window:(UIWindow*)window {
     if (action != NFBBackActionExitApp) [self disarmExit];
     switch (action) {
@@ -910,14 +927,12 @@ static void (^NFBTouchCountChanged)(void);
         case NFBBackActionPop:
             [(UINavigationController*)target popViewControllerAnimated:YES];
             break;
-        case NFBBackActionSplitPop:
-            [(UINavigationController*)target popViewControllerAnimated:YES];
+        case NFBBackActionSplitBack:
+            [self goBackInSplit:target window:window];
             break;
-        case NFBBackActionCloseSplit: {
-            SEL close = NSSelectorFromString(@"closeDetail:");
-            if ([target respondsToSelector:close]) ((void (*)(id, SEL, id))objc_msgSend)(target, close, nil);
+        case NFBBackActionCloseSplit:
+            [(BHTSplitTweetState*)target closeDetail:nil];
             break;
-        }
         case NFBBackActionRefreshHome: {
             UIControl* control = target;
             if ([control.superview isKindOfClass:UIScrollView.class]) {
@@ -1016,14 +1031,13 @@ static void (^NFBTouchCountChanged)(void);
     pan.fromLeft = left || divider; // the direction: inward from the left is rightward
     pan.fromDivider = divider;
     pan.dividerX = divider ? dividerX : 0.0;
-    self.plannedWindow = window;
     return YES;
 }
 
 // Only a sideways drag toward the middle of the screen; anything else (like a
 // vertical scroll that happens to start at the edge) fails at once.
 - (BOOL)gestureRecognizerShouldBegin:(UIGestureRecognizer*)recognizer {
-    if (![self isOurs:recognizer] || self.plannedWindow != recognizer.view) return NO;
+    if (![self isOurs:recognizer]) return NO;
     NFBBackPanGestureRecognizer* pan = (NFBBackPanGestureRecognizer*)recognizer;
     CGPoint translation = [pan translationInView:pan.view];
     CGPoint velocity = [pan velocityInView:pan.view];

@@ -11,11 +11,13 @@
 + (BOOL)boolForKey:(NSString*)key {
     return YES;
 }
++ (NSInteger)integerForKey:(NSString*)key { return 0; }
 @end
 
-BOOL NFBBackGestureReplacesSplitClose(void) {
-    return YES;
-}
+@implementation AuthViewController
+@end
+
+void RunSplitBackGestureTests(UIWindow* window, void (^record)(NSString*, BOOL), void (^done)(void));
 
 // Exercise the legacy path with X's synchronous split setter represented by a
 // container that immediately applies the two primary widths.
@@ -876,27 +878,33 @@ BOOL NFBBackGestureReplacesSplitClose(void) {
         [self checkNativeOpening];
         [self.link invalidate];
         self.link = nil;
-        BOOL passed = YES;
-        for (NSDictionary* result in self.results)
-            passed = passed && [result[@"passed"] boolValue];
-        NSDictionary* report = @{
-            @"passed": @(passed),
-            @"results": self.results,
-            @"opening_setup_ms": @(self.openingSetupMs),
-            @"first_frame_estimate_ms": @(self.firstFrameMs),
-            @"warm_first_frame_estimate_ms": @(self.warmFirstFrameMs),
-            @"initial_clicked_y": @(self.originalY),
-            @"screen_width": @(self.window.bounds.size.width)
-        };
-        NSData* data = [NSJSONSerialization dataWithJSONObject:report options:NSJSONWritingPrettyPrinted error:nil];
-        NSString* documents = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
-        for (NSString* name in self.images) {
-            [UIImagePNGRepresentation(self.images[name]) writeToFile:[documents stringByAppendingPathComponent:name] atomically:YES];
-        }
-        [data writeToFile:[documents stringByAppendingPathComponent:@"results.json"] atomically:YES];
-        NSLog(@"SPLIT_TEST_RESULTS %@", [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding]);
-        exit(passed ? 0 : 1);
+        RunSplitBackGestureTests(self.window, ^(NSString* name, BOOL passed) {
+            [self record:name passed:passed extra:nil];
+        }, ^{ [self finishTests]; });
     }
+}
+
+- (void)finishTests {
+    BOOL passed = YES;
+    for (NSDictionary* result in self.results)
+        passed = passed && [result[@"passed"] boolValue];
+    NSDictionary* report = @{
+        @"passed": @(passed),
+        @"results": self.results,
+        @"opening_setup_ms": @(self.openingSetupMs),
+        @"first_frame_estimate_ms": @(self.firstFrameMs),
+        @"warm_first_frame_estimate_ms": @(self.warmFirstFrameMs),
+        @"initial_clicked_y": @(self.originalY),
+        @"screen_width": @(self.window.bounds.size.width)
+    };
+    NSData* data = [NSJSONSerialization dataWithJSONObject:report options:NSJSONWritingPrettyPrinted error:nil];
+    NSString* documents = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
+    for (NSString* name in self.images) {
+        [UIImagePNGRepresentation(self.images[name]) writeToFile:[documents stringByAppendingPathComponent:name] atomically:YES];
+    }
+    [data writeToFile:[documents stringByAppendingPathComponent:@"results.json"] atomically:YES];
+    NSLog(@"SPLIT_TEST_RESULTS %@", [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding]);
+    exit(passed ? 0 : 1);
 }
 
 @end
