@@ -361,6 +361,19 @@ static __thread NSUInteger NFBLiquidGlassInstallationDepth;
 
 // MARK: - Sensitive media warnings
 
+// Mavskero fork: X gates sensitive accounts (the "change your settings" profile
+// interstitial), sensitive rows and quoted posts on the account's cached
+// "display sensitive media" setting. With the web cookie login that cache is
+// never refreshed from the server, so turning the setting on at x.com changes
+// nothing in the app. Treat it as on while warnings are disabled.
+%hook TFSTwitterSettings
+
+- (BOOL)showSensitiveMedia {
+    return [BHTSettings boolForKey:@"disable_sensitive_tweet_warnings"] ? YES : %orig;
+}
+
+%end
+
 %hook TFNTwitterStatus
 
 - (BOOL)hasImageInterstitial {

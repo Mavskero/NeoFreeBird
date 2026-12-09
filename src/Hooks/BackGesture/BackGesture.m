@@ -20,10 +20,8 @@
 //    4. a tweet open in the split column (wide screens): from the right edge,
 //       back one page inside the column, then close it; from the left edge, or
 //       rightward from the column's own left edge (the divider), close it
-//    5. go back to the previous page. On a tweet's comments the edge matters:
-//       from the right, one comment page at a time (the last one closes the
-//       comments); from the left, all the comment pages at once, back to the
-//       page the tweet was opened from
+//    5. go back to the previous page, one page at a time from either edge
+//       (a tweet, a reply, a reply to that reply: each swipe goes up one)
 //    6. on another tab: go to the first tab (Home)
 //    7. on Home: scroll the timeline to the top and refresh it
 //    8. right after that, if turned on: swipe once more to leave the app
@@ -64,7 +62,6 @@ typedef NS_ENUM(NSInteger, NFBBackAction) {
     NFBBackActionDismissPresented,
     NFBBackActionAttemptDismiss,
     NFBBackActionPop,
-    NFBBackActionPopToPage,
     NFBBackActionSplitBack,
     NFBBackActionCloseSplit,
     NFBBackActionRefreshHome,
@@ -123,7 +120,6 @@ static UIViewController* NFBFindController(UIViewController* root, Class cls, NS
     return nil;
 }
 
-// A tweet's comments page (the page a tweet opens to, and every reply opened from it).
 static BOOL NFBHaptics(void) {
     return [BHTSettings boolForKey:NFBBackGestureHapticsKey];
 }
@@ -214,43 +210,6 @@ static void NFBRefreshTimeline(UIControl* control, UIScrollView* list) {
     } else {
         [control sendActionsForControlEvents:UIControlEventValueChanged];
     }
-}
-
-static BOOL NFBIsConversationPage(UIViewController* page) {
-    static NSArray<Class>* classes;
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{
-        NSMutableArray<Class>* found = [NSMutableArray array];
-        for (NSString* name in @[@"T1ConversationContainerViewController",
-                                 @"T1TwitterSwift.ConversationContainerViewController"]) {
-            Class cls = NSClassFromString(name);
-            if (cls != Nil) [found addObject:cls];
-        }
-        classes = found;
-    });
-    // the page itself, or a wrapper right around it
-    NSArray<UIViewController*>* level = page != nil ? @[page] : @[];
-    for (NSUInteger depth = 0; depth < 3 && level.count != 0; depth++) {
-        NSMutableArray<UIViewController*>* next = [NSMutableArray array];
-        for (UIViewController* controller in level) {
-            for (Class cls in classes) {
-                if ([controller isKindOfClass:cls]) return YES;
-            }
-            [next addObjectsFromArray:controller.childViewControllers];
-        }
-        level = next;
-    }
-    return NO;
-}
-
-// Where the run of comment pages on top of the stack starts, or NSNotFound when
-// the top page isn't a comments page.
-static NSUInteger NFBConversationRunStart(UINavigationController* navigation) {
-    NSArray<UIViewController*>* pages = navigation.viewControllers;
-    NSUInteger start = pages.count;
-    while (start > 0 && NFBIsConversationPage(pages[start - 1]))
-        start--;
-    return start == pages.count ? NSNotFound : start;
 }
 
 static UIControl* NFBFindControl(UIView* root, BOOL (^match)(UIControl* control), NSUInteger depth) {
@@ -723,7 +682,7 @@ static void (^NFBTouchCountChanged)(void);
 #pragma mark Back stack
 
 // What closes a page shown on top, given the page.
-- (NFBBackAction)actionForPresented:(UIViewController*)top fromLeft:(BOOL)fromLeft target:(id __strong*)target {
+- (NFBBackAction)actionForPresented:(UIViewController*)top target:(id __strong*)target {
     if ([top isKindOfClass:UIAlertController.class]) {
         if (NFBCancelAction((UIAlertController*)top) == nil) return NFBBackActionNone; // has to be answered
         *target = top;
@@ -732,23 +691,13 @@ static void (^NFBTouchCountChanged)(void);
 
     UINavigationController* navigation = nil;
     NFBFindNavigation(top, &navigation, 0);
-    BOOL closeComments = NO; // left edge with nothing but comment pages in this sheet
     if (navigation != nil && !navigation.topViewController.navigationItem.hidesBackButton) {
-        NSUInteger start = fromLeft ? NFBConversationRunStart(navigation) : NSNotFound;
-        if (start == NSNotFound || start + 1 == navigation.viewControllers.count) {
-            *target = navigation;
-            return NFBBackActionPopPresented;
-        }
-        if (start > 0) {
-            *target = navigation.viewControllers[start - 1];
-            return NFBBackActionPopToPage;
-        }
-        closeComments = YES;
+        *target = navigation;
+        return NFBBackActionPopPresented;
     }
 
     // Its own Close/Cancel: the composer asks to save or discard a draft there.
-    UIViewController* page = closeComments ? navigation.viewControllers.firstObject
-                                           : (navigation.topViewController ?: top);
+    UIViewController* page = navigation.topViewController ?: top;
     UIBarButtonItem* item = NFBLeadingBarItem(page);
     if (item == nil && page != top) item = NFBLeadingBarItem(top);
     if (item != nil) {
@@ -774,11 +723,9 @@ static void (^NFBTouchCountChanged)(void);
     return NFBBackActionDismissPresented;
 }
 
-// Works out what back would do now. target receives what to act on.
-//
-// The edge matters on a tweet's comments: from the right, back goes one comment
-// page at a time and closes the comments after the first one; from the left it
-// closes all the comment pages at once, back to where the tweet was opened.
+// Works out what back would do now. target receives what to act on. The edge
+// only matters for the split column (step 4); everywhere else both edges go
+// back one page.
 - (NFBBackAction)actionForWindow:(UIWindow*)window
                         fromLeft:(BOOL)fromLeft
                      fromDivider:(BOOL)fromDivider
@@ -812,7 +759,7 @@ static void (^NFBTouchCountChanged)(void);
         NSString* name = NSStringFromClass(top.class);
         BOOL system = [name containsString:@"Keyboard"] || [name containsString:@"PictureInPicture"] ||
                       [name hasPrefix:@"_UI"];
-        if (!system) return [self actionForPresented:top fromLeft:fromLeft target:target];
+        if (!system) return [self actionForPresented:top target:target];
     }
 
     // 4. a tweet in the split column
@@ -828,11 +775,6 @@ static void (^NFBTouchCountChanged)(void);
     if (navigation != nil) {
         UIViewController* page = navigation.topViewController;
         if (!page.navigationItem.hidesBackButton) {
-            NSUInteger start = fromLeft ? NFBConversationRunStart(navigation) : NSNotFound;
-            if (start != NSNotFound && start + 1 < navigation.viewControllers.count) {
-                *target = navigation.viewControllers[start > 0 ? start - 1 : 0];
-                return NFBBackActionPopToPage;
-            }
             *target = navigation;
             return NFBBackActionPop;
         }
@@ -947,11 +889,6 @@ static void (^NFBTouchCountChanged)(void);
             if ([BHTSettings boolForKey:NFBBackGestureExitKey] && window.isKeyWindow) {
                 [self armExit:window];
             }
-            break;
-        }
-        case NFBBackActionPopToPage: {
-            UIViewController* page = target;
-            [page.navigationController popToViewController:page animated:YES];
             break;
         }
         case NFBBackActionBarButton:
