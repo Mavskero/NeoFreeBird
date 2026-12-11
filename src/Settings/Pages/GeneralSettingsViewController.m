@@ -11,6 +11,7 @@
 #import <objc/runtime.h>
 
 static NSString* const kBackGestureSidesKey = @"android_back_gesture_sides";
+static NSString* const kInnerRotationKey = @"inner_screen_rotation";
 static const void* kSliderEntryKey = &kSliderEntryKey;
 
 @implementation GeneralSettingsViewController
@@ -32,6 +33,18 @@ static const void* kSliderEntryKey = &kSliderEntryKey;
             return [self localized:@"ANDROID_BACK_GESTURE_SIDES_RIGHT"];
         default:
             return [self localized:@"ANDROID_BACK_GESTURE_SIDES_BOTH"];
+    }
+}
+
+// 0 any direction, 1 portrait only, 2 landscape only
+- (NSString*)labelForInnerRotation:(NSInteger)choice {
+    switch (choice) {
+        case 0:
+            return [self localized:@"INNER_SCREEN_ROTATION_FREE"];
+        case 1:
+            return [self localized:@"INNER_SCREEN_ROTATION_PORTRAIT"];
+        default:
+            return [self localized:@"INNER_SCREEN_ROTATION_LANDSCAPE"];
     }
 }
 
@@ -133,6 +146,8 @@ static const void* kSliderEntryKey = &kSliderEntryKey;
     NSString* subtitle = nil;
     if ([key isEqualToString:kBackGestureSidesKey]) {
         subtitle = [self labelForSides:[BHTSettings integerForKey:kBackGestureSidesKey]];
+    } else if ([key isEqualToString:kInnerRotationKey]) {
+        subtitle = [self labelForInnerRotation:[BHTSettings integerForKey:kInnerRotationKey]];
     }
     if (subtitle == nil) {
         return [super tableView:tableView cellForRowAtIndexPath:indexPath];
@@ -187,6 +202,15 @@ static const void* kSliderEntryKey = &kSliderEntryKey;
                            values:@[@0, @1, @2]
                             label:^NSString*(NSInteger value) { return [self labelForSides:value]; }
                            forKey:kBackGestureSidesKey
+                           sender:sender];
+}
+
+// The lock picks the new choice up from NSUserDefaultsDidChangeNotification.
+- (void)showInnerRotationPicker:(NSDictionary*)sender {
+    [self showChoicesWithTitleKey:@"INNER_SCREEN_ROTATION_TITLE"
+                           values:@[@2, @0, @1]
+                            label:^NSString*(NSInteger value) { return [self labelForInnerRotation:value]; }
+                           forKey:kInnerRotationKey
                            sender:sender];
 }
 

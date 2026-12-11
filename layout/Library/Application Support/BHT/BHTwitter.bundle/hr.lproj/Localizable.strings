@@ -393,3 +393,9 @@
 "SUBSCRIPTION_UNDO_SEND_DURATION_LABEL" = "%ld sekundi";
 "GITHUB_DOWNLOAD_WARNING_TITLE" = "Dobro došao!";
 "GITHUB_DOWNLOAD_WARNING_MESSAGE" = "Provjeri je li NeoFreeBird instaliran s našeg službenog GitHuba. Ne možemo pomoći s problemima uzrokovanim drugim IPA datotekama, a možda ne možeš ni znati sadrži li tvoja verzija zlonamjerni kod. Ako imaš pitanja, otvori prijavu na GitHubu.";
+
+/* Mavskero fork: inner-screen rotation lock */
+"INNER_SCREEN_ROTATION_TITLE" = "Inner screen rotation";
+"INNER_SCREEN_ROTATION_FREE" = "Any direction";
+"INNER_SCREEN_ROTATION_LANDSCAPE" = "Landscape only (left and right)";
+"INNER_SCREEN_ROTATION_PORTRAIT" = "Portrait only";

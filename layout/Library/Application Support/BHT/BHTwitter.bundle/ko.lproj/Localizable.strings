@@ -359,3 +359,9 @@
 "ANDROID_BACK_GESTURE_EXIT_TOAST" = "Swipe back again to leave";
 "ANDROID_BACK_GESTURE_HAPTICS_DETAIL" = "A light tap where letting go goes back, and a firmer one when the timeline refreshes.";
 "ANDROID_BACK_GESTURE_HAPTICS_TITLE" = "Back gesture haptics";
+
+/* Mavskero fork: inner-screen rotation lock */
+"INNER_SCREEN_ROTATION_TITLE" = "Inner screen rotation";
+"INNER_SCREEN_ROTATION_FREE" = "Any direction";
+"INNER_SCREEN_ROTATION_LANDSCAPE" = "Landscape only (left and right)";
+"INNER_SCREEN_ROTATION_PORTRAIT" = "Portrait only";

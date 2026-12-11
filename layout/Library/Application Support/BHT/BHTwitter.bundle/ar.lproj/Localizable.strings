@@ -408,3 +408,9 @@
 "COMPOSITION_COMPLETE_SENDING_TWEET_TOAST_NOTIFICATION_MESSAGE" = "أُرسل ردك!";
 "DM_MESSAGE_ACTION_OPEN_GENERIC_TITLE" = "فتح التغريدة";
 "DISMISS_LABEL" = "إغلاق";
+
+/* Mavskero fork: inner-screen rotation lock */
+"INNER_SCREEN_ROTATION_TITLE" = "Inner screen rotation";
+"INNER_SCREEN_ROTATION_FREE" = "Any direction";
+"INNER_SCREEN_ROTATION_LANDSCAPE" = "Landscape only (left and right)";
+"INNER_SCREEN_ROTATION_PORTRAIT" = "Portrait only";

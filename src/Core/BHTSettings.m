@@ -105,7 +105,15 @@ static NSDictionary<NSString*, NSDictionary*>* BHTSettingsPages(void) {
                       @"default": @YES},
                     @{@"key": @"android_back_gesture_haptics",
                       @"parentKey": @"android_back_gesture",
-                      @"default": @YES}
+                      @"default": @YES},
+                    // Mavskero fork: inner-screen rotation lock (InnerRotation/)
+                    @{
+                        @"type": @"compactButton",
+                        @"key": @"inner_screen_rotation",
+                        @"default": @2,
+                        @"titleKey": @"INNER_SCREEN_ROTATION_TITLE",
+                        @"action": @"showInnerRotationPicker:"
+                    }
                 ]
             },
             @"appearance": @{
